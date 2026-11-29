@@ -140,12 +140,19 @@ static int parse_notes(const char *js, note_t *out, int maxn, double beat, int c
             const char *c2 = strchr(d, ':');
             if (c2) dur_beats = atof(c2 + 1);
         }
+        /* 带 start 的音符按绝对起点排（和弦要同时响）；不带就沿用累加 */
+        double start_beats = -1;
+        const char *sst = strstr(p, "\"start\"");
+        if (sst && (!brace || sst < brace)) {
+            const char *c3 = strchr(sst, ':');
+            if (c3) start_beats = atof(c3 + 1);
+        }
         if (pitch > 0 && pitch < 128) {
             out[n].pitch = pitch;
-            out[n].start = t;
+            out[n].start = (start_beats >= 0) ? start_beats * beat : t;
             out[n].dur = dur_beats * beat;
             out[n].ch = ch;
-            t += dur_beats * beat;
+            t = out[n].start + dur_beats * beat;
             n++;
         } else if (pitch == 0) {
             t += dur_beats * beat;      /* 休止符 */
@@ -1445,10 +1452,15 @@ static char *op_sheet(const char *json) {
         notes[j + 1] = kn; xs[j + 1] = kx; uis[j + 1] = ku;
     }
 
-    /* 时间轴：按识别出的时值累加（1/16 为单位）。四分音符=4u=1 拍 */
+    /* 时间轴：旋律(ch0) 按识别出的时值累加；伴奏(ch1) 对齐到最近的旋律音起点。
+     * 一份钢琴谱有两条线（旋律 + 伴奏和弦）。以前所有音都塞进一条串行时间轴，
+     * 和弦只能一个接一个弹，听起来是散的单音。现在分两条：伴奏和弦叠在
+     * 同一拍上，do_render 混音时用不同音色。 */
     double beat = 60.0 / tempo, t = 0;
     int hist[17] = {0};
+    int n_mel = 0, n_acc = 0;
     for (int i = 0; i < nn; i++) {
+        if (notes[i].ch != 0) continue;
         int u = uis[i];
         if (u < 1) u = 4;
         if (u > 16) u = 16;
@@ -1456,10 +1468,70 @@ static char *op_sheet(const char *json) {
         double beats = u / 4.0;
         notes[i].start = t;
         notes[i].dur = beats * beat;
-        notes[i].ch = 0;
         t += beats * beat;
+        n_mel++;
     }
     double total_sec = t;
+    /* 伴奏的起点：用旋律的 (x, start) 当锚点做线性插值。
+     * 不能"对齐到最近的旋律音"—— 旋律只有 7 个 onset，全页 66 个伴奏音会
+     * 全挤到这 7 个点上（实测一次 33 个音同时响）。 */
+    {
+        int mx[64], mj_[64];
+        int nm = 0;
+        for (int j = 0; j < nn && nm < 64; j++)
+            if (notes[j].ch == 0) { mx[nm] = xs[j]; mj_[nm] = j; nm++; }
+        for (int i = 0; i < nn; i++) {
+            if (notes[i].ch == 0) continue;
+            int u = uis[i];
+            if (u < 1) u = 4;
+            if (u > 16) u = 16;
+            {
+                /* 全页 x 范围 → 0..旋律总时长 的线性映射。
+                 * 用旋律自己的 x 范围当锚点不行：小提琴第一个音出现在页面中部，
+                 * 左边那些伴奏和弦全被钳到 0，一次 33 个音同时响。 */
+                /* 只按伴奏自己的 x 取范围（旋律的 xs 带了谱表偏移，不能用） */
+                int xmin = 0, xmax = 0, got = 0;
+                for (int q = 0; q < nn; q++) {
+                    if (notes[q].ch == 0) continue;
+                    if (!got) { xmin = xmax = xs[q]; got = 1; }
+                    else {
+                        if (xs[q] < xmin) xmin = xs[q];
+                        if (xs[q] > xmax) xmax = xs[q];
+                    }
+                }
+                if (!got) { xmin = 0; xmax = 1; }
+                double span = (xmax > xmin) ? (double)(xmax - xmin) : 1.0;
+                double tl = total_sec > 0 ? total_sec : 1.0;
+                double st2 = (xs[i] - xmin) / span * tl;
+                if (st2 < 0) st2 = 0;
+                notes[i].start = st2;
+            }
+            notes[i].dur = (u / 4.0) * beat;
+            n_acc++;
+        }
+        /* 伴奏降噪：同一个起拍（±半格）只留最低的那个音。
+         * 钢琴左手是分解和弦，模型一拍能给 4~6 个符头，全留下就是一团糊
+         * （小星星 114 个伴奏音糊成"乱弹琴"）。 */
+        for (int i = 0; i < nn; i++) {
+            if (notes[i].ch == 0 || notes[i].start < 0) continue;
+            int lowest = 1;
+            for (int j = 0; j < nn; j++) {
+                if (j == i || notes[j].ch == 0) continue;
+                if (fabs(notes[j].start - notes[i].start) < beat * 0.25 &&
+                    notes[j].pitch < notes[i].pitch) { lowest = 0; break; }
+            }
+            if (!lowest) { notes[i].dur = 0; notes[i].ch = 2; }   /* 标记丢弃 */
+        }
+        {
+            int k2 = 0;
+            for (int i = 0; i < nn; i++) {
+                if (notes[i].ch == 2) continue;
+                notes[k2++] = notes[i];
+            }
+            n_acc -= (nn - k2);
+            nn = k2;
+        }
+    }
 
     /* ---------- 节拍处理 ----------
      * 只按识别出来的时值排时间轴有两个毛病：
@@ -1475,12 +1547,21 @@ static char *op_sheet(const char *json) {
         notes[i].start = g;
     }
     for (int i = 0; i < nn; i++) {
-        double end = (i + 1 < nn) ? notes[i + 1].start : notes[i].start + grid;
+        if (notes[i].ch != 0) continue;      /* 伴奏保持自身时值，别伸到下一拍盖住旋律 */
+        double end = notes[i].start + grid;
+        for (int j = i + 1; j < nn; j++)
+            if (notes[j].ch == 0 && notes[j].start > notes[i].start) { end = notes[j].start; break; }
         if (end <= notes[i].start) end = notes[i].start + grid;
         notes[i].dur = (end - notes[i].start) * 0.98;   /* 连奏：填满，只留 2% 断点 */
         if (notes[i].dur < grid * 0.9) notes[i].dur = grid * 0.9;
     }
-    if (nn > 0) total_sec = notes[nn - 1].start + notes[nn - 1].dur;
+    if (nn > 0) {
+        double e = 0;
+        for (int i = 0; i < nn; i++)
+            if (notes[i].start + notes[i].dur > e) e = notes[i].start + notes[i].dur;
+        total_sec = e;
+    }
+    fprintf(stderr, "  [omr] 声部：旋律 %d 音、伴奏 %d 音\n", n_mel, n_acc);
 
     if (metro) {
         /* 每拍一个短促高音当节拍器（96 BPM 时 1 拍 = 0.625 秒），
@@ -1525,7 +1606,7 @@ static char *op_sheet(const char *json) {
     }
     if (!strstr(midi_path, ".mid")) strncat(midi_path, ".mid", sizeof(midi_path) - strlen(midi_path) - 1);
 
-    size_t cap = 4096 + (size_t)nn * 48;
+    size_t cap = 4096 + (size_t)nn * 80;
     char *mj = malloc(cap);
     char *mr = NULL;
     if (mj) {
@@ -1534,8 +1615,8 @@ static char *op_sheet(const char *json) {
         for (int i = 0; i < nn && o + 60 < cap; i++) {
             double beats = notes[i].dur / beat;
             if (beats < 0.25) beats = 0.25;
-            o += (size_t)snprintf(mj + o, cap - o, "%s{\"pitch\":%d,\"dur\":%.2f}",
-                                  i ? "," : "", notes[i].pitch, beats);
+            o += (size_t)snprintf(mj + o, cap - o, "%s{\"pitch\":%d,\"dur\":%.2f,\"start\":%.3f}",
+                                  i ? "," : "", notes[i].pitch, beats, notes[i].start / beat);
         }
         snprintf(mj + o, cap - o, "]}");
         mr = op_midi(mj);
@@ -1560,7 +1641,7 @@ static char *op_sheet(const char *json) {
     snprintf(res, 1400,
         "{\"ok\":1,\"path\":\"%s\",\"file\":\"%s\",\"mp3\":\"%s\",\"image\":\"%s\","
         "\"notes\":%d,\"staves\":%d,"
-        "\"engine\":\"内置 OMR（PP 谱线投影 + 符头厚度）\","
+        "\"engine\":\"内置 OMR（YOLOv8n on NPU + 谱线投影）\","
         "\"answer\":\"从五线谱认出 %d 个音符（%d 组谱表），已生成 MIDI：%s\"}",
         midi_path, mp3, mp3, g_annot_path, nn_melody, ns, nn_melody, ns, midi_path);
     return res;

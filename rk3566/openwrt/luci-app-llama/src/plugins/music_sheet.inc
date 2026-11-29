@@ -18,6 +18,7 @@ typedef struct { int top, bot, space; int x0, x1; } staff_t;      /* 谱线中�
 
 /* 跑 ffmpeg 把任意图片转成 PGM(P5) 灰度；返回 malloc 的像素缓冲 */
 static unsigned char *sheet_gray(const char *img, int scale, int *pw, int *ph) {
+    mkdir("/tmp/llama_agent", 0777);   /* 重启后这个目录不在，ffmpeg 会写不进去 */
     char pgm[600];
     snprintf(pgm, sizeof(pgm), "/tmp/llama_agent/.sheet_%ld.pgm", (long)getpid());
     char cmd[1600];
@@ -238,7 +239,7 @@ static int cc_label(unsigned char *b, int w, int h, cc_t *out, int maxo) {
  * 外部程序 /opt/omr/omr_detect 输出 "cls score cx cy w h"（原图坐标），
  * cls: 0 实心符头 1 空心符头 2 横桁 3 休止 4 谱号。
  * 返回 1 表示用上了模型，0 表示没有（调用方退回手写检测）。 */
-typedef struct { float cx, cy, w, h, score; } mbox_t;
+typedef struct { float cx, cy, w, h, score; int cls; } mbox_t;
 
 static int omr_model_ready(void) {
     return access("/opt/omr/omr_detect", X_OK) == 0 &&
@@ -250,6 +251,7 @@ static int omr_run_model(const char *img, int scale, mbox_t *heads, int maxh,
                          int *nh, mbox_t *beams, int *nb, mbox_t *clefs, int *nc,
                          int *outw, int *outh) {
     *nh = *nb = *nc = 0;
+    mkdir("/tmp/llama_agent", 0777);
     char raw[600], cmd[1600];
     snprintf(raw, sizeof(raw), "/tmp/llama_agent/.omr_%ld.rgb", (long)getpid());
     if (scale > 1)
@@ -282,10 +284,10 @@ static int omr_run_model(const char *img, int scale, mbox_t *heads, int maxh,
     if (!pp) { unlink(raw); return 0; }
     int cls; float sc, cx, cy, bw, bh;
     while (fscanf(pp, "%d %f %f %f %f %f", &cls, &sc, &cx, &cy, &bw, &bh) == 6) {
-        mbox_t m = {cx, cy, bw, bh, sc};
+        mbox_t m = {cx, cy, bw, bh, sc, cls};
         if (cls <= 1) { if (*nh < maxh) heads[(*nh)++] = m; }
         else if (cls == 2) { if (*nb < 200) beams[(*nb)++] = m; }
-        else if (cls == 4) { if (*nc < 20) clefs[(*nc)++] = m; }
+        else if (cls == 4 || cls == 5) { if (*nc < 20) clefs[(*nc)++] = m; }
     }
     pclose(pp);
     unlink(raw);
@@ -562,6 +564,9 @@ static int sheet_to_notes(const char *img, note_t *notes, int *xs, int *uis, int
     static const int STEP_T[7] = {0, 1, 3, 5, 7, 8, 10};      /* 从 E 起 */
     static const int STEP_B[7] = {0, 2, 4, 5, 7, 9, 10};      /* 从 G 起 */
     int nn = 0, heads = 0;
+    int rawx[3000], rawm[3000], rawu[3000], rawsp[3000], rawst[3000], rawtr[3000];
+    int nraw = 0;
+    int scnt[24] = {0}, ssum[24] = {0};      /* 每条谱表的符头数 / 音高和 */
     head_t *hdall = malloc(sizeof(head_t) * 2000);
     int ndall = 0;
 
@@ -595,15 +600,35 @@ static int sheet_to_notes(const char *img, note_t *notes, int *xs, int *uis, int
          * 可靠规则：谱表数成偶数时，按上下顺序奇偶配对 —— 偶数=上行(高音)，奇数=下行(低音)。
          * 谱表数为奇数（单行谱）时退回按谱号墨迹判断。 */
         int treble, lower_staff = 0;
-        if (ns % 2 == 0) {
-            treble = (s % 2 == 0) ? 1 : 0;
-            lower_staff = (s % 2 == 1);
-        } else {
-            treble = staff_is_treble(px, w, h, &st[s]);
+        /* 谱号类型优先问模型：每条谱表找 cy 最近、x 最靠左的那个谱号框。
+         * 以前靠"ns 偶数就上下配对"或数墨迹，钢琴+小提琴三行谱表里
+         * 一旦判反，音高整条错八度，平均音高也跟着乱 → 旋律谱表挑错。 */
+        int clef_told = 0;
+        if (use_model) {
+            float bestd = 1e9f;
+            int bestc = -1;
+            for (int ci = 0; ci < nmc; ci++) {
+                float cy = (st[s].top + st[s].bot) * 0.5f;
+                float dy = fabsf(mclefs[ci].cy - cy);
+                if (dy > sp * 5) continue;
+                if (dy < bestd) { bestd = dy; bestc = ci; }
+            }
+            if (bestc >= 0) { treble = (mclefs[bestc].cls == 4) ? 1 : 0; clef_told = 1; }
         }
+        if (!clef_told) {
+            if (ns % 2 == 0) {
+                treble = (s % 2 == 0) ? 1 : 0;
+                lower_staff = (s % 2 == 1);
+            } else {
+                treble = staff_is_treble(px, w, h, &st[s]);
+            }
+        }
+        (void)lower_staff;
+        if (use_model)
+            fprintf(stderr, "  [omr] 谱表%d 谱号=%s%s 符头待定\n", s,
+                    treble ? "高音" : "低音", clef_told ? "(模型)" : "(墨迹)");
         /* 注意：不能简单地"跳过下行谱表" —— 实测这张谱的符头大部分落在下行，
          * 一跳就只剩 2 个音。旋律提取要在音符生成之后再按"同一时刻取最高音"做。 */
-        (void)lower_staff;
         /* 按列厚度找符头（谱线不擦：符头骑在线上，擦线会把它切成两半） */
         int nb;
         if (use_model) {
@@ -616,24 +641,19 @@ static int sheet_to_notes(const char *img, note_t *notes, int *xs, int *uis, int
                 int my = (int)mheads[mi].cy;
                 int mx = (int)mheads[mi].cx;
                 if (my < st[s].top - sp * 3 || my > st[s].bot + sp * 3) continue;
-                int hollow = 0;
-                /* 空心/实心由模型给不了（合并成一类了），用图上的墨量判定 */
-                int x0 = mx - sp / 2, x1 = mx + sp / 2, y0 = my - sp / 2, y1 = my + sp / 2;
-                int ink = 0, area = 0;
-                for (int yy = y0; yy <= y1; yy++)
-                    for (int xx = x0; xx <= x1; xx++) {
-                        if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
-                        area++;
-                        if (px[(size_t)yy * w + xx]) ink++;
-                    }
-                if (area > 0 && ink * 100 / area < 45) hollow = 1;
+                /* 模型直接给实心(0)/空心(1)两类，不用墨量猜了 */
+                int hollow = (mheads[mi].cls == 1) ? 1 : 0;
                 int u = hollow ? 8 : 4;                 /* 空心→二分, 实心→四分 */
-                for (int bi = 0; bi < nmb; bi++) {
-                    float dx = mheads[mi].cx - mbeams[bi].cx;
-                    float dy = mheads[mi].cy - mbeams[bi].cy;
-                    if (fabsf(dx) < mbeams[bi].w * 0.6f && fabsf(dy) < mbeams[bi].h * 0.8f + sp) {
-                        u = 2;                           /* 有横桁 → 八分 */
-                        break;
+                /* 空心符头从不连桁：只有实心符头才按"落在横桁附近"降成八分。
+                 * 以前不分实心空心，全谱一半音符被误判成八分（实测 47/49）。 */
+                if (!hollow) {
+                    for (int bi = 0; bi < nmb; bi++) {
+                        float dx = mheads[mi].cx - mbeams[bi].cx;
+                        float dy = mheads[mi].cy - mbeams[bi].cy;
+                        if (fabsf(dx) < mbeams[bi].w * 0.6f && fabsf(dy) < mbeams[bi].h * 0.8f + sp) {
+                            u = 2;                       /* 有横桁 → 八分 */
+                            break;
+                        }
                     }
                 }
                 /* 横桁检不到时用几何判时值：符头左右两侧扫竖列墨迹找符干，
@@ -685,12 +705,14 @@ static int sheet_to_notes(const char *img, note_t *notes, int *xs, int *uis, int
             nb = detect_heads(px, w, h, &st[s], hd, 4000);
         }
         for (int i = 0; i < nb && ndall < 2000; i++) hdall[ndall++] = hd[i];
-        for (int i = 0; i < nb && nn < maxn; i++) {
+        for (int i = 0; i < nb; i++) {
             /* y → 音高：以最下面那条线为锚点，每半间距一级。
              * 高音谱号底线 E4(64)，音名 E F G A B C D；
              * 低音谱号底线 G2(43)，音名 G A B C D E F。 */
             double steps = (double)(st[s].bot - hd[i].y) / (sp / 2.0);
-            int n = (int)floor(steps / 2.0 + 0.5);                /* 半间距一级 → 全间距两级 */
+            /* 每"半个谱间距"就是一级音（线到相邻间是一个音级差）。
+             * 以前这里又除了 2，等于把音程压成一半 —— 小星星听起来"乱弹琴"就是它。 */
+            int n = (int)floor(steps + 0.5);
             int idx = n;                                          /* n=0 → E4 */
             int oct = 0;
             while (idx < 0) { idx += 7; oct--; }
@@ -698,24 +720,61 @@ static int sheet_to_notes(const char *img, note_t *notes, int *xs, int *uis, int
             const int *STEPSEL = treble ? STEP_T : STEP_B;
             int midi = (treble ? 64 : 43) + STEPSEL[idx] + 12 * oct;
             if (midi < 36 || midi > 96) continue;
-            /* 取最高声部：同一 x 位置（同一拍）如果有更高的符头，就丢掉这个音。
-             * 钢琴谱里低音伴奏与旋律同拍出现，不筛就会把主旋律盖掉
-             * （两只老虎一直"听不出旋律"就是这原因）。 */
+            /* 先全部收起来，等所有谱表都算完再挑声部 —— 必须按"音高"挑，
+             * 不能按"页面 y"挑：钢琴+小提琴那种三行谱表，小提琴那行画在
+             * 钢琴下面（y 更大），但音更高，按 y 挑会把小提琴整条旋律当低音扔掉。 */
+            if (getenv("OMR_DBG") && nraw < 8)
+                fprintf(stderr, "  [dbg] 符头 y=%d 底line=%d sp=%d -> midi %d (treble=%d)\n",
+                        (int)hd[i].y, st[s].bot, sp, midi, treble);
+            if (nraw < 3000) {
+                rawx[nraw] = hd[i].x;
+                rawm[nraw] = midi;
+                rawu[nraw] = hd[i].u > 0 ? hd[i].u : 4;
+                rawsp[nraw] = sp;
+                rawst[nraw] = s;
+                rawtr[nraw] = treble;
+                nraw++;
+                if (s < 24) { scnt[s]++; ssum[s] += midi; }
+            }
+        }
+    }
+
+    /* 先定"哪条谱表是旋律谱表"：符头 >=3 的谱表里平均音高最高那条。
+     * 输出是单声部的（MIDI 生成是一串顺序音），全谱混在一起必然是低音和弦
+     * 占满时间轴 —— 卡农那张 46/49 个音都是八分就是这个原因。
+     * 钢琴+小提琴三行谱表时，小提琴画在下面但音最高，这样挑才挑得对。 */
+    /* 声部划分：高音谱表 = 旋律(ch0)，低音谱表 = 伴奏(ch1)。
+     * 以前是"平均音高最高的那条谱表当旋律"，钢琴谱 5 个系统有 5 条右手谱表，
+     * 只能挑到一条 —— 小星星 5 行 35 个旋律音只认出 7 个，其余全跑伴奏去了。 */
+    /* 旋律谱表 ch=0，其它有音符的谱表当伴奏 ch=1。
+     * 旋律在"同一时刻取最高音"（和弦只留顶音）；伴奏保留全部和弦音。 */
+    for (int i = 0; i < nraw && nn < maxn; i++) {
+        int si = rawst[i];
+        int is_mel = rawtr[i];
+        if (!is_mel && (si >= 24 || scnt[si] < 3)) continue;   /* 空谱表别当伴奏 */
+        if (is_mel) {
+            /* 右手和弦只留顶音，保证旋律是一条线 */
             int is_low = 0;
-            for (int q = 0; q < ndall; q++) {
-                if (hdall[q].x > hd[i].x - sp && hdall[q].x < hd[i].x + sp &&
-                    hdall[q].y < hd[i].y - sp / 2) { is_low = 1; break; }
+            for (int q = 0; q < nraw; q++) {
+                /* 只在同一条谱表里比：不同系统的音符 x 会撞在一起，
+                 * 跨谱表比会互相压制（小星星 35 个旋律音只剩 21 个）。 */
+                if (q == i || !rawtr[q] || rawst[q] != si) continue;
+                if (abs(rawx[q] - rawx[i]) < rawsp[i] && rawm[q] > rawm[i]) { is_low = 1; break; }
             }
             if (is_low) continue;
-            notes[nn].pitch = midi;
-            notes[nn].start = 0;
-            notes[nn].dur = 0;
-            notes[nn].ch = 0;
-            if (xs) xs[nn] = hd[i].x;
-            if (uis) uis[nn] = hd[i].u > 0 ? hd[i].u : 4;
-            nn++;
-            heads++;
         }
+        notes[nn].pitch = rawm[i];
+        notes[nn].start = 0;
+        notes[nn].dur = 0;
+        notes[nn].ch = is_mel ? 0 : 1;
+        /* 旋律的 x 加"谱表序号 × 100000"：五个系统的 x 范围完全重叠
+         * （每行都从左边开始），只按 x 排序会把不同系统的音交叉串起来 ——
+         * 小星星 42 个旋律音顺序全乱，听起来就是乱弹琴。
+         * 加上偏移后按 xs 排序 = 先系统、再左右。伴奏保持原始 x。 */
+        if (xs) xs[nn] = is_mel ? (rawx[i] + si * 100000) : rawx[i];
+        if (uis) uis[nn] = rawu[i];
+        nn++;
+        heads++;
     }
     if (pstaves) *pstaves = ns;
     if (g_annot_path[0] && hdall) write_bmp_annot(g_annot_path, px, w, h, hdall, ndall);
