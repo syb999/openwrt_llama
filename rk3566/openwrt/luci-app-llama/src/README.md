@@ -59,7 +59,7 @@ plugins/      14 个 .so
 |---|---|
 | `math` | 数学：算式 / 方程 / 方程组 / 统计 / 数论 / 行程 / 鸡兔 / 工程 |
 | `curl` | 解析 DevTools「Copy as cURL」直接发请求，响应按 JSON/HTML/二进制分类落盘 |
-| `jq` | 本地 JSON：probe 探测结构 / get 分批取值 / table 导表格+CSV / query 自定义表达式 |
+| `jq` | 本地 JSON：probe 探测结构 / get 分批取值 / table 导表格+CSV（多层包裹自动找数组；行内子数组、包裹层平级数组各导一个 CSV）/ query 自定义表达式 |
 | `doc` | 文档读写：PDF/Word/Excel/PPT → 文本；生成 docx/xlsx/pptx/pdf |
 | `sys` | 文件与系统：sysinfo / shell / list / du / grep / read / write / http_get |
 | `net` | 网络诊断：ip / route / dns / arp / ping / port / trace / wifi |
@@ -651,6 +651,26 @@ EOF
 ```
 
 加新动作在表里加一行。
+
+**jq.table 的"多层包裹 → 表格"**（`plugins/json_table.inc`）
+
+数组在哪不写死候选键名，让 jq 自己探：
+
+1. **主表** = 包裹层（路径里不含下标）中元素最多、元素是对象的那个数组
+   —— 就是"`data` 里那个完整数据数组"，叫 `list` / `rows` / 别的名字都认
+   （`{"code":0,"data":{"page":{"list":[…]}}}` 这种两层包裹也能选中 `list`）。
+   导出**完整数据**：jq 直接写文件，没有缓冲区上限（实测 14000 行 / 8.6MB 的 CSV 一行不少）。
+2. **第 2 层** = 主表每一行里挂的数组，**可能同时有好几个**（items / payments / coupons…），
+   每个各导一个 `<base>_sub_<键名>.csv`，带 `row` 指回主表第几行；
+   中间夹着对象层也算（`list[].price.coupons[]` → `price_coupons`）。
+   名额（`MAXSUBS`=12）不够时先保第 2 层，第 2 层收完才轮到包裹层平级数组。
+3. **第 3 层不拆**（`MAXSUBLEVEL`=1）。更深的嵌套数据原样留在第 2 层表格的单元格里
+   （JSON 文本），不丢；要单独看用 `op=query`。结果里会写"还有 N 个更深数组没拆表"。
+
+探测只看**形状**（`group_by` 后的唯一路径），跟行数无关 —— 一万行的 JSON 也只有几行输出，
+不会再把管道灌满、把 jq 掐死（以前就因此误报过"不是合法 JSON"）。
+
+一个 json 只导一次：重跑会先删掉同 base 的旧 `_sub_*.csv`，免得旧表混进 xlsx。
 
 **插件联动**（`PIPES[]`）
 

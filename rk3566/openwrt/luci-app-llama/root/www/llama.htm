@@ -1544,7 +1544,10 @@
                         "| 文件 | `" + nm0 + "` |",
                         "| 格式 | " + (String(j.format || "xlsx").toUpperCase()) + " |"];
           if (j.rows) lines0.push("| 行数 | " + j.rows + " |");
-          if (sh.length) lines0.push("| 工作表 | " + esc(sh.join(" · ")) + " |");
+          if (sh.length) lines0.push("| 工作表 | " + esc(sh.map(function(x){
+            /* doc 返回的是表名字符串，jq 返回的是 {name,path,rows} 对象 */
+            return (typeof x === "string") ? x : ((x && x.name) || "");
+          }).join(" · ")) + " |");
           if (j.size) lines0.push("| 大小 | " + (j.size / 1024).toFixed(1) + " KB |");
           if (j.verified) lines0.push("| 校验 | 已回读验证 ✓ |");
           v = lines0.join("\n");

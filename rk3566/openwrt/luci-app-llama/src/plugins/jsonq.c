@@ -23,6 +23,7 @@
 #include <sys/stat.h>
 #include <dirent.h>
 #include <sys/wait.h>
+#include <fcntl.h>
 #include "plugin.h"
 
 #define OUTMAX    32768
@@ -235,7 +236,11 @@ static int run_jq(const char *expr, const char *file, char *out, size_t cap) {
     return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
 }
 
-static int run_jq_raw(const char *expr, const char *file, char *out, size_t cap) {
+/* compact=1 时加 -c：一行一个值。要按行解析 jq 输出的调用方必须用这个，
+ * 否则数组会被 jq 展开成多行（[...] 里每个成分单独一行），按行切就全错。
+ * -r 保留：字符串仍然原样输出（我们的 CSV / join 输出都靠这个）。
+ * 返回：0 正常；1 = 输出超过缓冲被我们掐断（拿到了前一部分）；-1 = jq 出错。 */
+static int run_jq_x(const char *expr, const char *file, char *out, size_t cap, int compact) {
     int fd[2];
     if (pipe(fd) != 0) return -1;
     pid_t pid = fork();
@@ -245,23 +250,66 @@ static int run_jq_raw(const char *expr, const char *file, char *out, size_t cap)
         dup2(fd[1], STDERR_FILENO);
         close(fd[0]); close(fd[1]);
         alarm(60);
-        char *argv[] = { (char *)"jq", (char *)"-r", (char *)expr, (char *)file, NULL };
+        char *argv[8];
+        int n = 0;
+        argv[n++] = (char *)"jq";
+        argv[n++] = (char *)"-r";
+        if (compact) argv[n++] = (char *)"-c";
+        argv[n++] = (char *)expr;
+        argv[n++] = (char *)file;
+        argv[n] = NULL;
         execv("/usr/bin/jq", argv);
         _exit(127);
     }
     close(fd[1]);
     size_t n = 0;
     ssize_t r;
+    int full = 0;
     while ((r = read(fd[0], out + n, cap - 1 - n)) > 0) {
         n += (size_t)r;
-        if (n + 2 >= cap) break;
+        if (n + 2 >= cap) { full = 1; break; }
     }
     out[n] = 0;
     close(fd[0]);
     int st = 0;
     waitpid(pid, &st, 0);
     if (WIFEXITED(st) && WEXITSTATUS(st) == 127) return -1;
-    return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+    if (full) return 1;                 /* 我们主动不读了，jq 多半吃 SIGPIPE */
+    return (WIFEXITED(st) && WEXITSTATUS(st) == 0) ? 0 : -1;
+}
+
+static int run_jq_raw(const char *expr, const char *file, char *out, size_t cap) {
+    return run_jq_x(expr, file, out, cap, 0) == 0 ? 0 : -1;
+}
+
+static int run_jq_c(const char *expr, const char *file, char *out, size_t cap) {
+    return run_jq_x(expr, file, out, cap, 1) == 0 ? 0 : -1;
+}
+
+/* jq 的输出直接写进文件。导表必须走这个：主表可能几万行，用 8MB 缓冲区
+ * 迟早截断，而"截断的 CSV"就是数据不全 —— 用户要的是完整数据。
+ * 返回 0 成功，-1 失败（文件可能半截，调用方负责删）。 */
+static int run_jq_to_file(const char *expr, const char *file, const char *outpath) {
+    int fd = open(outpath, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return -1;
+    pid_t pid = fork();
+    if (pid < 0) { close(fd); return -1; }
+    if (pid == 0) {
+        dup2(fd, STDOUT_FILENO);
+        /* stderr 不用看：出错只看退出码（正文输出混杂进文件反而把 CSV 弄脏） */
+        int dn = open("/dev/null", O_WRONLY);
+        if (dn >= 0) dup2(dn, STDERR_FILENO);
+        close(fd);
+        alarm(180);
+        char *argv[] = { (char *)"jq", (char *)"-r", (char *)expr, (char *)file, NULL };
+        execv("/usr/bin/jq", argv);
+        _exit(127);
+    }
+    close(fd);
+    int st = 0;
+    waitpid(pid, &st, 0);
+    if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) return -1;
+    return 0;
 }
 
 
@@ -347,6 +395,10 @@ static int looks_json(const char *path) {
     return 0;
 }
 
+/* json_table.inc 里的路径发现（list_wrapper_arrays / pick_main_auto / jq_expr_from）
+ * probe 也要用：数组在哪不能靠写死的键名候选，两层包裹就全瞎。 */
+#include "json_table.inc"
+
 /* probe：结构探测 —— 是数组还是对象，多长，第一条有哪些字段 */
 static char *op_probe(const char *json) {
     char fname[768] = {0}, qpath[512] = {0};
@@ -398,8 +450,8 @@ static char *op_probe(const char *json) {
 
     char *out = malloc(OUTMAX);
     if (!out) return NULL;
-    char expr[1024];
-    char root[512] = {0};          /* 选定的数组路径，导出 CSV 时用 */
+    char expr[4400];
+    char root[3000] = {0};          /* 选定的数组路径，导出 CSV 时用 */
     char dl[900] = {0};            /* 导出的 CSV 路径（给页面下载按钮） */
     long cnt = 0;
 
@@ -410,26 +462,16 @@ static char *op_probe(const char *json) {
         char tmp[128] = {0};
         if (run_jq_raw(expr, path, tmp, sizeof(tmp)) == 0) cnt = atol(tmp);
     } else {
-        /* 没给 path：自动找最长的数组 */
-        static const char *cands[] = {"rows", "list", "items", "records", "feeds", "data", NULL};
-        char best[512] = {0};
-        long blen = 0;
-        for (int i = 0; cands[i] && blen == 0; i++) {
-            char expr2[300], tmp[256];
-            snprintf(expr2, sizeof(expr2), ".data.%s | if type==\"array\" then length else 0 end", cands[i]);
-            if (run_jq_raw(expr2, path, tmp, OUTMAX) == 0 && atol(tmp) > 0) {
-                snprintf(best, sizeof(best), ".data.%s", cands[i]);
-                blen = atol(tmp);
-            }
-            if (blen == 0) {
-                snprintf(expr2, sizeof(expr2), ".%s | if type==\"array\" then length else 0 end", cands[i]);
-                if (run_jq_raw(expr2, path, tmp, OUTMAX) == 0 && atol(tmp) > 0) {
-                    snprintf(best, sizeof(best), ".%s", cands[i]);
-                    blen = atol(tmp);
-                }
-            }
+        /* 没给 path：看包裹层里有哪些数组，挑元素最多、元素是对象的那个。
+         * 以前死认 .data.X，两层包裹（.data.page.list）一个都命中不了，
+         * 于是把 `.data` 这个对象当数组，报出来的东西全是错的。 */
+        static arrpath_t pa[MAXARR];
+        int np = list_wrapper_arrays(path, pa, MAXARR);
+        int bi = (np > 0) ? pick_main_auto(pa, np) : -1;
+        if (bi >= 0) {
+            jq_expr_from(&pa[bi], pa[bi].ncomp, root, sizeof(root));
+            cnt = pa[bi].len;
         }
-        if (best[0]) { snprintf(root, sizeof(root), "%s", best); cnt = blen; }
     }
 
     if (!root[0]) {
@@ -451,18 +493,19 @@ static char *op_probe(const char *json) {
     }
 
     /* ---- 统一格式化：主数组 + 条数 + 字段列表（按 JSON 里的原始顺序） ---- */
-    char fields[16384] = {0};
+    static char fields[16384];      /* 大缓冲放静态区：别吃栈 */
+    fields[0] = 0;
     /* 关键：不能用 `unique`（会按字母排序），要用 reduce 保序去重 ——
      * 用户看到的就是 JSON 响应里的字段顺序。 */
     snprintf(expr, sizeof(expr),
         "[%s[] | keys_unsorted[]] | reduce .[] as $k ([]; if (index($k) != null) then . else . + [$k] end)"
         " | join(\"\\n\")", root);
-    run_jq_raw(expr, path, fields, sizeof(fields));
+    if (run_jq_raw(expr, path, fields, sizeof(fields)) != 0) fields[0] = 0;
 
-    char keys[160][96];
+    static char keys[160][96];
     int nk = 0;
     {
-        char tmpk[16384];
+        static char tmpk[16384];
         snprintf(tmpk, sizeof(tmpk), "%s", fields);
         char *sv = NULL;
         for (char *ln = strtok_r(tmpk, "\n", &sv); ln && nk < 160; ln = strtok_r(NULL, "\n", &sv))
@@ -470,16 +513,23 @@ static char *op_probe(const char *json) {
     }
 
     size_t off = 0;
-    if (cnote[0]) off += (size_t)snprintf(out + off, OUTMAX - off, "%s", cnote);
-    off += (size_t)snprintf(out + off, OUTMAX - off,
-        "**主数组** `%s` · %ld 条 · %d 个字段\n\n", root, cnt, nk);
+    /* 往 out 追加时夹住 off：snprintf 的返回值是"原本想写多少"，可以大于
+     * 剩余空间；以前 off 直接累加，写满之后 out+off 就跑到缓冲外面（越界写）。 */
+    #define OUTADD(...) do { \
+        if (off + 1 < OUTMAX) { \
+            int w_ = snprintf(out + off, OUTMAX - off, __VA_ARGS__); \
+            if (w_ > 0) off += (size_t)w_; \
+            if (off >= OUTMAX) off = OUTMAX - 1; \
+        } \
+    } while (0)
+
+    if (cnote[0]) OUTADD("%s", cnote);
+    OUTADD("**主数组** `%s` · %ld 条 · %d 个字段\n\n", root, cnt, nk);
     if (nk > 0) {
-        off += (size_t)snprintf(out + off, OUTMAX - off, "**字段**（按 JSON 里的顺序）\n\n");
-        for (int i = 0; i < nk && i < 40 && off < OUTMAX - 200; i++)
-            off += (size_t)snprintf(out + off, OUTMAX - off, "- `%s`\n", keys[i]);
-        if (nk > 40)
-            off += (size_t)snprintf(out + off, OUTMAX - off, "- …共 %d 个字段（完整列表看导出的 CSV 表头）\n", nk);
-        off += (size_t)snprintf(out + off, OUTMAX - off, "\n");
+        OUTADD("**字段**（按 JSON 里的顺序）\n\n");
+        for (int i = 0; i < nk && i < 40; i++) OUTADD("- `%s`\n", keys[i]);
+        if (nk > 40) OUTADD("- …共 %d 个字段（完整列表看导出的 CSV 表头）\n", nk);
+        OUTADD("\n");
     }
 
     /* ---- 导出 CSV：表头 + 每行都按同一个键顺序取值，列绝不会错位 ---- */
@@ -489,10 +539,11 @@ static char *op_probe(const char *json) {
         mkdir(dir, 0755);
         snprintf(dl, sizeof(dl), "%s/jq_%ld.csv", dir, (long)time(NULL));
 
-        char prog[32768];
+        static char prog[32768];
         size_t po = (size_t)snprintf(prog, sizeof(prog), "(%s[] | [", root);
-        for (int i = 0; i < nk && po + 120 < sizeof(prog); i++) {
-            char kk[160];
+        int built = 1;
+        for (int i = 0; i < nk; i++) {
+            char kk[220];
             size_t ko = 0;
             for (const char *q = keys[i]; *q && ko + 4 < sizeof(kk); q++) {
                 if (*q == '"' || *q == '\\') kk[ko++] = '\\';
@@ -500,29 +551,42 @@ static char *op_probe(const char *json) {
             }
             kk[ko] = 0;
             /* 每个元素必须自带括号：不然 "|" 会把后一个 .["k"] 作用到前一个的结果上 */
-            /* 缺字段 → 空单元格。以前 tostring 会把 null 写成字符串 "null"，
-             * 30 行 × 90 列里有 1254 格是 "null"，导出的 xlsx 看着就是一坨乱码。 */
-            po += (size_t)snprintf(prog + po, sizeof(prog) - po,
-                                   "%s(.[\"%s\"] | if . == null then \"\" "
-                                   "elif type==\"string\" then . else tostring end)",
-                                   i ? ", " : "", kk);
+            /* 缺字段 → 空单元格；false 不能变成空（// 会把 false 当空），用 null 判断 */
+            if (po + 400 >= sizeof(prog)) { built = 0; break; }
+            int w = snprintf(prog + po, sizeof(prog) - po,
+                             "%s(.[\"%s\"] | if . == null then \"\" "
+                             "elif type==\"string\" then . else tostring end)",
+                             i ? ", " : "", kk);
+            if (w <= 0 || po + (size_t)w >= sizeof(prog)) { built = 0; break; }
+            po += (size_t)w;
         }
-        snprintf(prog + po, sizeof(prog) - po, "] | @csv)");
-
-        static char buf[1 << 20];
-        if (run_jq_raw(prog, path, buf, sizeof(buf)) == 0) {
-            FILE *fp = fopen(dl, "w");
-            if (fp) {
-                for (int i = 0; i < nk; i++)          /* 表头顺序 = JSON 顺序 */
-                    fprintf(fp, "%s\"%s\"", i ? "," : "", keys[i]);
-                fputc('\n', fp);
-                fwrite(buf, 1, strlen(buf), fp);
-                fclose(fp);
-                off += (size_t)snprintf(out + off, OUTMAX - off,
-                    "已导出 CSV（%ld 行 × %d 列，列序与 JSON 一致），点下面的「下载文件」拿走。\n", cnt, nk);
+        if (built) {
+            snprintf(prog + po, sizeof(prog) - po, "] | @csv)");
+            /* 直写文件（原来 1MB 缓冲会静默截断）：jq 只出行，表头由我们补，
+             * 所以先写 .rows，再拼出最终 CSV。 */
+            char rowf[1000];
+            snprintf(rowf, sizeof(rowf), "%s.rows", dl);
+            if (run_jq_to_file(prog, path, rowf) == 0) {
+                FILE *rf = fopen(rowf, "rb");
+                FILE *fp = rf ? fopen(dl, "w") : NULL;
+                if (fp) {
+                    for (int i = 0; i < nk; i++)          /* 表头顺序 = JSON 顺序 */
+                        fprintf(fp, "%s\"%s\"", i ? "," : "", keys[i]);
+                    fputc('\n', fp);
+                    char cb[8192];
+                    size_t got;
+                    while ((got = fread(cb, 1, sizeof(cb), rf)) > 0)
+                        fwrite(cb, 1, got, fp);
+                    fclose(fp);
+                    OUTADD("已导出 CSV（%ld 行 × %d 列，列序与 JSON 一致），"
+                           "点下面的「下载文件」拿走。\n", cnt, nk);
+                } else dl[0] = 0;
+                if (rf) fclose(rf);
+                unlink(rowf);
             } else dl[0] = 0;
         } else dl[0] = 0;
     }
+    #undef OUTADD
 
     char ans[300];
     snprintf(ans, sizeof(ans), "%s", strrchr(path, '/') ? strrchr(path, '/') + 1 : path);
@@ -588,8 +652,6 @@ static char *op_get(const char *json) {
     return r;
 }
 
-#include "json_table.inc"
-
 /* ---------------- 入口 ---------------- */
 static char *run(const char *json_in) {
     char op[32] = {0};
@@ -625,7 +687,10 @@ static plugin_desc_t desc = {
     PLUGIN_API_VERSION,
     "jq",
     "本地 JSON 处理（板上 jq）：probe 探测结构(数组/条数/字段)、get 分批取值(path+offset/limit)、"
-    "table 导出表格+全字段CSV、query 自定义表达式。不指定 file 就用最近抓到的 json",
+    "table 导出表格+全字段CSV（自动找到 data 里那个完整数据数组，叫 list/rows 都认；"
+    "行内子数组各导一个 CSV、可转成多 sheet；再深的嵌套留在子表单元格里）、"
+    "query 自定义表达式。"
+    "不指定 file 就用最近抓到的 json",
     "{\"op\":\"probe\"}  |  {\"op\":\"get\",\"path\":\".data.rows\",\"offset\":0,\"limit\":5}"
     "  |  {\"op\":\"table\",\"limit\":15}  |  {\"op\":\"query\",\"query\":\".data.rows|map(.title)\"}",
     run,

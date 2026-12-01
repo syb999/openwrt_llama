@@ -46,6 +46,7 @@ typedef struct {
     int  nform;
     int  insecure;
     int  follow;
+    int  tls_retry;              /* 1 = 第一次证书校验失败，已自动补 -k 重试 */
     char parse_note[256];        /* 解析过程中的提示（比如忽略了 -o） */
 } curlreq_t;
 
@@ -417,9 +418,9 @@ static void mkdirs(const char *path) {
     mkdir(tmp, 0755);          /* 补最后一级：只建中间层的话 -o 写不进去 */
 }
 
-/* 跑 curl，响应写文件，meta 拿状态码等信息 */
-static int run_curl(curlreq_t *r, const char *outfile, char *meta, size_t metacap,
-                    char *errbuf, size_t errcap) {
+/* 跑一次 curl，响应写文件，meta 拿状态码等信息。失败时 *ecode 是 curl 的退出码 */
+static int run_curl_once(curlreq_t *r, const char *outfile, char *meta, size_t metacap,
+                         char *errbuf, size_t errcap, int *ecode) {
     char *argv[192];
     int n = 0;
     char codebuf[256], maxbuf[32], tbuf[32], fbuf[32];
@@ -502,11 +503,53 @@ static int run_curl(curlreq_t *r, const char *outfile, char *meta, size_t metaca
     }
     /* curl 非 0 一般是网络错误：把 stderr 带出去 */
     if (WIFEXITED(st) && WEXITSTATUS(st) != 0) {
+        if (ecode) *ecode = WEXITSTATUS(st);
         snprintf(errbuf, errcap, "curl 退出码 %d：%.300s", WEXITSTATUS(st),
                  meta[0] ? meta : "(无输出)");
         return -1;
     }
     return 0;
+}
+
+/* 证书类失败的退出码：
+ *   51  对端证书/指纹不合法
+ *   60  证书没法用已知 CA 认证（自签、过期、域名不匹配、缺中间证书）
+ *   77  读不到本地 CA 证书包 —— OpenWrt 上没装 ca-certificates 时最常见
+ *   83  issuer 校验失败
+ * 这几种补 -k 都能过。90/91（pin 失败、OCSP 状态）补了也没用，不放进来。
+ * 退出码抓不全时再看 curl 自己吐的话（stderr 和 -w 共用同一个管道）。 */
+static int is_tls_fail(int ec, const char *msg) {
+    if (ec == 51 || ec == 60 || ec == 77 || ec == 83) return 1;
+    if (!msg) return 0;
+    if (strstr(msg, "SSL certificate problem")) return 1;
+    if (strstr(msg, "certificate verify")) return 1;
+    if (strstr(msg, "error setting certificate")) return 1;
+    if (strstr(msg, "sslv3 alert") || strstr(msg, "SSL_ERROR")) return 1;
+    return 0;
+}
+
+/* 跑 curl：证书类失败且用户没给 -k 时，自动补 -k 再跑一次。
+ * 内网自签/过期证书的接口很常见，让用户为此手动加 -k 等于把活推回去。 */
+static int run_curl(curlreq_t *r, const char *outfile, char *meta, size_t metacap,
+                    char *errbuf, size_t errcap) {
+    int ec = 0;
+    if (run_curl_once(r, outfile, meta, metacap, errbuf, errcap, &ec) == 0)
+        return 0;
+    /* ec <= 0：fork/超时/找不到 curl，跟证书无关，不重试 */
+    if (ec > 0 && !r->insecure && is_tls_fail(ec, meta)) {
+        r->insecure = 1;
+        r->tls_retry = 1;
+        meta[0] = 0;
+        errbuf[0] = 0;
+        ec = 0;
+        if (run_curl_once(r, outfile, meta, metacap, errbuf, errcap, &ec) == 0)
+            return 0;
+        char tmp[1024];
+        snprintf(tmp, sizeof(tmp), "%s（证书错误，已自动补 -k 重试，仍然失败）",
+                 errbuf[0] ? errbuf : "请求失败");
+        snprintf(errbuf, errcap, "%s", tmp);
+    }
+    return -1;
 }
 
 /* 按 UTF-8 边界截断：按字节硬切会把中文切成半个字，整个输出就成乱码了 */
@@ -783,7 +826,9 @@ static char *do_send(curlreq_t *r, int show_body) {
     char ext[16];
     /* 先用 URL 后缀猜，拿到真实 content-type 后会重命名 */
     snprintf(ext, sizeof(ext), "bin");
-    snprintf(base, sizeof(base), "resp_%ld", (long)time(NULL));
+    /* 带上 pid：同一秒内发两个请求（一句话里两步 curl）时，
+     * 只看时间戳会把前一个响应覆盖掉，后面对着的就是别人的数据 */
+    snprintf(base, sizeof(base), "resp_%ld_%ld", (long)time(NULL), (long)getpid());
     snprintf(outfile, sizeof(outfile), "%s/%s.%s", dir, base, ext);
 
     char meta[2048] = {0}, errb[1024] = {0};
@@ -862,6 +907,12 @@ static char *do_send(curlreq_t *r, int show_body) {
         ctype[0] ? ctype : "-", size, tm);
     if (effurl[0] && strcmp(effurl, r->url) != 0)
         ti += (size_t)snprintf(text + ti, OUTMAX - ti, "| 最终地址 | %s |\n", effurl);
+
+    /* 自动补 -k 成功时必须写出来：这次没校验证书，用户要知情 */
+    if (r->tls_retry)
+        ti += (size_t)snprintf(text + ti, OUTMAX - ti,
+            "\n> 第一次请求证书校验失败（自签 / 过期 / 缺 CA），已自动加 `-k` 重试成功 —— "
+            "这次连接没有校验证书。\n");
 
     int shown = 0;
     char *decoded = NULL;                 /* 解过 \uXXXX 的副本，后面 jq 也要用 */
@@ -1013,6 +1064,7 @@ static char *do_send(curlreq_t *r, int show_body) {
 
     char *res = jpair(text, ans, extra);
     free(text);
+    free(decoded);              /* 之前一直没释放：每次 JSON 响应漏一份（ASan 抓到） */
 
     /* 顺手给个 .txt 伴生（只对文本类，图片/压缩包生成 .txt 是垃圾） */
     int is_texty = (!ctype[0] || strstr(ctype, "text/") || strstr(ctype, "xml")
@@ -1130,6 +1182,7 @@ static plugin_desc_t desc = {
     "把浏览器 DevTools「Copy as cURL」的整段内容丢进来，直接发出去并整理响应："
     "JSON 自动缩进 + 把 Unicode 转义还原成中文 + 找出条目数组报总数和前几条，"
     "HTML 剥标签取正文，二进制/大响应存文件。落盘后的字段提取/表格交给 jq 插件。"
+    "证书校验失败（自签/过期/缺 CA，curl 退出码 51/60/77/83）会自动补 -k 重试一次。"
     "支持 bash/cmd/PowerShell 的续行和各种引号写法。"
     "注意：只给 curl 原文本身，不要在后面接 | jq / | wc 这类管道——响应已经自动整理好了",
     "{\"curl\":\"curl 'https://api.example.com/v1' -H 'accept: application/json'\"}"
