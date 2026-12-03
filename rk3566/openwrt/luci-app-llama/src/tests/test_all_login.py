@@ -13,9 +13,18 @@ cases = [
     ("p5", "静态 · 需要先切 tab", "http://127.0.0.1/bztest/p5.html"),
     ("p6", "静态 · React 受控", "http://127.0.0.1/bztest/p6.html"),
     ("p7", "静态 · 复杂布局干扰", "http://127.0.0.1/bztest/p7.html"),
+    # 扫码登录默认页（整页没有 input，只有「扫码登陆/密码登陆」两个切换入口）
+    ("p8", "扫码页 · span tab（登陆写法）", "http://127.0.0.1/bztest/p8.html"),
+    ("p9", "扫码页 · tab 在 iframe 里", "http://127.0.0.1/bztest/p9.html"),
+    ("p10", "扫码页 · 面板异步渲染", "http://127.0.0.1/bztest/p10.html"),
+    ("p11", "扫码页 · 只认真实点击", "http://127.0.0.1/bztest/p11.html"),
+    ("p12", "扫码页 · 密码框 type=text", "http://127.0.0.1/bztest/p12.html"),
+    ("p13", "扫码页 · 二维码/脚本全挂(应失败)", "http://127.0.0.1/bztest/p13.html"),
     ("v1", "Vue · v-model + localStorage", "http://127.0.0.1/vuetest/v1.html"),
     ("v2", "Vue · 弹窗 + 两步点击 + 懒加载", "http://127.0.0.1/vuetest/v2.html"),
 ]
+# p13 是故意坏掉的页面：期望失败，而且报错里要能看出"扫码登录 / 二维码没加载出来"
+EXPECT_FAIL = {"p13"}
 
 print("%-4s %-30s %-5s %-7s %-6s %s" % ("页", "场景", "结果", "cookie", "耗时", "说明"))
 print("-" * 104)
@@ -33,7 +42,8 @@ for tag, desc, url in cases:
     except ValueError:
         print("%-4s %-30s %-5s %-7s %5.1fs %s" % (tag, desc, "ERR", "-", dt, "输出非 JSON"))
         continue
-    if d.get("ok"):
+    want_fail = tag in EXPECT_FAIL
+    if bool(d.get("ok")) != want_fail:
         okn += 1
         st = d.get("storage") or {}
         keys = list((st.get("local") or {}).keys())

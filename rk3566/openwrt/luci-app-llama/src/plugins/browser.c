@@ -36,6 +36,7 @@
 
 #define BZ_OUT_MAX (2 * 1024 * 1024)     /* cookie 多的时候能到几百 KB */
 #define BZ_TIMEOUT 200                   /* 秒。chrome 冷启动 + 等跳转，留足余量 */
+#define BZ_WORKDIR "/tmp/browse"         /* 和 py 侧的 WORKDIR 同一个目录 */
 
 static char *jerr(const char *msg) {
     char *o = malloc(strlen(msg) + 32);
@@ -81,8 +82,37 @@ static int jget(const char *js, const char *key, char *out, size_t cap) {
     return 0;
 }
 
-/* fork 出 python3，脚本走 -c 传，参数走 stdin */
+/* 内嵌的 py 源码要落盘再跑。
+ * 为什么不用 `python3 -c <源码>`：Linux 单个参数上限 128KB（MAX_ARG_STRLEN），
+ * 这份脚本已经 130KB 出头，exec 直接 E2BIG —— 现象是"找不到 python3"。
+ * 落成一个文件就没有大小限制，也顺带能直接在板子上 python3 调试。 */
+static const char *script_file(void) {
+    static char path[64];
+    static int ready = 0;
+    const char *src = PY_BROWSE_SRC;
+    size_t len = strlen(src);
+
+    snprintf(path, sizeof(path), "%s/browse.py", BZ_WORKDIR);
+    if (ready) return path;
+    mkdir(BZ_WORKDIR, 0755);
+    /* 每个进程第一次用到时重写一遍：只比大小不可靠（换版本大小可能一样），
+       而 130KB 写进 tmpfs 一次也就是几毫秒 */
+    char tmp[80];
+    snprintf(tmp, sizeof(tmp), "%s.p%d", path, (int)getpid());
+    FILE *f = fopen(tmp, "w");
+    if (!f) return NULL;
+    size_t n = fwrite(src, 1, len, f);
+    if (fclose(f) != 0 || n != len) { unlink(tmp); return NULL; }
+    if (rename(tmp, path) != 0) { unlink(tmp); return NULL; }
+    ready = 1;
+    return path;
+}
+
+/* fork 出 python3，参数走 stdin */
 static char *run_py(const char *op, const char *json) {
+    const char *script = script_file();
+    if (!script) return strdup("{\"error\":\"写不了 /tmp/browse/browse.py（目录不可写或空间不够）\"}");
+
     int in[2], ou[2];
     if (pipe(in) != 0) return strdup("{\"error\":\"pipe 失败\"}");
     if (pipe(ou) != 0) { close(in[0]); close(in[1]); return strdup("{\"error\":\"pipe 失败\"}"); }
@@ -98,10 +128,13 @@ static char *run_py(const char *op, const char *json) {
         dup2(ou[1], 2);
         close(in[0]); close(in[1]);
         close(ou[0]); close(ou[1]);
+        /* 超时兜底（chrome 偶尔卡在永不结束的请求上）必须装在子进程里：
+           agent 没装 SIGALRM 处理器，装在父进程的话默认动作是把整个
+           agent 杀掉，而不是让这次调用返回"超时"。alarm 会跨 exec 保留。 */
+        alarm((unsigned)BZ_TIMEOUT);
         char *argv[] = {
             (char *)"python3",
-            (char *)"-c",
-            (char *)PY_BROWSE_SRC,
+            (char *)script,
             (char *)op,
             NULL
         };
@@ -120,40 +153,43 @@ static char *run_py(const char *op, const char *json) {
     }
     close(in[1]);
 
-    /* 超时兜底：chrome 偶尔会卡在等待某个永不结束的请求上，
-     * 不设上限的话 agent 会一直挂在那儿（手停都停不掉） */
-    alarm((unsigned)BZ_TIMEOUT);
-
     char *buf = malloc(BZ_OUT_MAX);
     if (!buf) {
         close(ou[0]);
+        kill(pid, SIGKILL);
         waitpid(pid, NULL, 0);
-        alarm(0);
         return NULL;
     }
     size_t n = 0;
     ssize_t r;
-    int timed_out = 0;
+    int full = 0;
     while ((r = read(ou[0], buf + n, BZ_OUT_MAX - 1 - n)) > 0) {
         n += (size_t)r;
-        if (n + 1 >= BZ_OUT_MAX) break;
+        if (n + 1 >= BZ_OUT_MAX) { full = 1; break; }
     }
     buf[n] = 0;
     close(ou[0]);
-    alarm(0);
 
     int st = 0;
-    if (waitpid(pid, &st, WNOHANG) == 0) {
-        /* 还活着 → 上面是超时中断的，强杀 */
+    if (full) {
+        /* 子进程还在往管道里写，还可能写很久 → 直接杀掉，半截 JSON 没用 */
         kill(pid, SIGKILL);
         waitpid(pid, &st, 0);
-        timed_out = 1;
+    } else if (waitpid(pid, &st, 0) < 0) {
+        st = 0;
     }
+    int timed_out = (WIFSIGNALED(st) && WTERMSIG(st) == SIGALRM);
+
     if (WIFEXITED(st) && WEXITSTATUS(st) == 127) {
         free(buf);
         return strdup("{\"error\":\"找不到 python3，browser 插件用不了\"}");
     }
-    if (timed_out && n == 0) {
+    if (full) {
+        free(buf);
+        return strdup("{\"error\":\"browser 输出超过 2MB，已丢弃（截断的 JSON 没法解析）。"
+                      "cookie 太多时加 domain 字段过滤，或用 op=shot 看现场\"}");
+    }
+    if (timed_out) {
         free(buf);
         char msg[256];
         snprintf(msg, sizeof(msg),
@@ -230,43 +266,41 @@ static void h_parse(const char *html, char *tag, size_t tcap, hattr_t *a, int *a
     }
 }
 
-/* 找标签内的可见文本（<button>登录</button> 这种） */
-static void h_text(const char *html, char *out, size_t cap) {
-    out[0] = 0;
-    const char *gt = strchr(html, '>');
-    if (!gt) return;
-    gt++;
-    const char *end = strchr(gt, '<');
-    if (!end) end = gt + strlen(gt);
-    size_t n = (size_t)(end - gt);
-    while (n && (gt[0] == ' ' || gt[0] == '\n' || gt[0] == '\t' || gt[0] == '\r')) { gt++; n--; }
-    while (n && (gt[n-1] == ' ' || gt[n-1] == '\n' || gt[n-1] == '\t' || gt[n-1] == '\r')) n--;
-    if (n >= cap) n = cap - 1;
-    memcpy(out, gt, n); out[n] = 0;
+
+
+/* 生成一段能放进 python 源码里的双引号字符串字面量：\ 和 " 都要转义。
+ * 这些选择器最终嵌套三层（C 字符串 → python 源码 → CSS/JS），
+ * 所以引号必须一路转义下去，否则生成出来的代码是语法错的。 */
+static char *pystr(const char *s, char *out, size_t cap) {
+    size_t o = 0;
+    if (o + 1 < cap) out[o++] = '"';
+    for (const char *p = s; *p && o + 3 < cap; p++) {
+        if (*p == '"' || *p == '\\') out[o++] = '\\';
+        out[o++] = *p;
+    }
+    if (o + 2 < cap) out[o++] = '"';
+    out[o] = 0;
+    return out;
 }
 
-
-/* JSON 反转义：前端 JSON.stringify 之后，正文里的 " 会变成 \" ，
- * 不解开的话解析器拿到的是 <input type=\"text\" …> → 属性全读成带反斜杠的垃圾，
- * 生成的代码看起来就"跟输入无关"。 */
-static void jun_esc(char *s) {
-    char *r = s, *w = s;
-    while (*r) {
-        if (*r == '\\' && r[1]) {
-            r++;
-            switch (*r) {
-                case 'n': *w++ = '\n'; break;
-                case 't': *w++ = '\t'; break;
-                case 'r': *w++ = '\r'; break;
-                case '"': *w++ = '"'; break;
-                case '\\': *w++ = '\\'; break;
-                case '/': *w++ = '/'; break;
-                default: *w++ = *r; break;
-            }
-            r++;
-        } else *w++ = *r++;
+/* CSS 属性值：统一用单引号包（python 字面量是双引号），值里的 ' 按 CSS 规则转义 */
+static void cssq(const char *v, char *out, size_t cap) {
+    size_t o = 0;
+    if (o + 1 < cap) out[o++] = '\'';
+    for (const char *p = v; *p && o + 3 < cap; p++) {
+        if (*p == '\'') out[o++] = '\\';
+        out[o++] = *p;
     }
-    *w = 0;
+    if (o + 2 < cap) out[o++] = '\'';
+    out[o] = 0;
+}
+
+/* XPath 1.0 没有转义：值里有单引号就用双引号，两种都有就没法表达（返回 0） */
+static int xpq(const char *v, char *out, size_t cap) {
+    if (!strchr(v, '\'')) { snprintf(out, cap, "'%s'", v); return 1; }
+    if (!strchr(v, '"')) { snprintf(out, cap, "\"%s\"", v); return 1; }
+    out[0] = 0;
+    return 0;
 }
 
 typedef struct {
@@ -456,26 +490,35 @@ static char *run_gen(const char *json_in) {
     char purpose[64]; guess_purpose(t, purpose, sizeof(purpose));
     const char *fw = guess_framework(t, html);
 
-    char css[512] = {0}, xp[700] = {0}, xptxt[400] = {0}, xpin[700] = {0}, xparia[600] = {0};
+    char css[512] = {0}, xp[700] = {0}, xptxt[760] = {0}, xpin[700] = {0}, xparia[600] = {0};
+    char qv[420], qt[420], qlit[2400];
     if (t->id[0]) snprintf(css, sizeof(css), "#%s", t->id);
-    else if (t->nm[0]) snprintf(css, sizeof(css), "%s[name='%s']", t->tag, t->nm);
+    else if (t->nm[0]) { cssq(t->nm, qv, sizeof(qv)); snprintf(css, sizeof(css), "%s[name=%s]", t->tag, qv); }
     else if (tc[0] && !tuns) snprintf(css, sizeof(css), "%s.%s", t->tag, tc);
-    else if (t->aria[0]) snprintf(css, sizeof(css), "%s[aria-label='%s']", t->tag, t->aria);
-    else if (t->ph[0]) snprintf(css, sizeof(css), "%s[placeholder='%s']", t->tag, t->ph);
+    else if (t->aria[0]) { cssq(t->aria, qv, sizeof(qv)); snprintf(css, sizeof(css), "%s[aria-label=%s]", t->tag, qv); }
+    else if (t->ph[0]) { cssq(t->ph, qv, sizeof(qv)); snprintf(css, sizeof(css), "%s[placeholder=%s]", t->tag, qv); }
     else if (tc[0]) snprintf(css, sizeof(css), "%s.%s", t->tag, tc);
     else snprintf(css, sizeof(css), "%s", t->tag);
 
     if (t->id[0]) snprintf(xp, sizeof(xp), "//%s[@id='%s']", t->tag, t->id);
-    else if (t->nm[0]) snprintf(xp, sizeof(xp), "//%s[@name='%s']", t->tag, t->nm);
-    else if (t->aria[0]) snprintf(xp, sizeof(xp), "//%s[@aria-label='%s']", t->tag, t->aria);
-    else if (tc[0] && best > 0 && strcasecmp(nd[0].tag, t->tag))
-        snprintf(xp, sizeof(xp), "//%s//%s[contains(@class,'%s')]", nd[0].tag, t->tag, tc);
-    else if (tc[0]) snprintf(xp, sizeof(xp), "//%s[contains(@class,'%s')]", t->tag, tc);
-    else snprintf(xp, sizeof(xp), "//%s", t->tag);
+    else if (t->nm[0] && xpq(t->nm, qv, sizeof(qv)))
+        snprintf(xp, sizeof(xp), "//%s[@name=%s]", t->tag, qv);
+    else if (t->aria[0] && xpq(t->aria, qv, sizeof(qv)))
+        snprintf(xp, sizeof(xp), "//%s[@aria-label=%s]", t->tag, qv);
+    else if (tc[0] && best > 0 && strcasecmp(nd[0].tag, t->tag)) {
+        xpq(tc, qv, sizeof(qv));
+        snprintf(xp, sizeof(xp), "//%s//%s[contains(@class,%s)]", nd[0].tag, t->tag, qv);
+    } else if (tc[0]) {
+        xpq(tc, qv, sizeof(qv));
+        snprintf(xp, sizeof(xp), "//%s[contains(@class,%s)]", t->tag, qv);
+    } else snprintf(xp, sizeof(xp), "//%s", t->tag);
 
-    if (t->txt[0]) snprintf(xptxt, sizeof(xptxt), "//%s[normalize-space()='%s']", t->tag, t->txt);
-    if (t->aria[0]) snprintf(xparia, sizeof(xparia), "//%s[@aria-label='%s']", t->tag, t->aria);
-    if (best > 0) snprintf(xpin, sizeof(xpin), "//%s//input | //%s//textarea", nd[0].tag, nd[0].tag);
+    if (t->txt[0] && xpq(t->txt, qt, sizeof(qt)))
+        snprintf(xptxt, sizeof(xptxt), "//%s[normalize-space()=%s]", t->tag, qt);
+    if (t->aria[0] && xpq(t->aria, qv, sizeof(qv)))
+        snprintf(xparia, sizeof(xparia), "//%s[@aria-label=%s]", t->tag, qv);
+    if (best > 0 && strcasecmp(nd[0].tag, t->tag))
+        snprintf(xpin, sizeof(xpin), "//%s//input | //%s//textarea", nd[0].tag, nd[0].tag);
 
     int is_input = strstr(role, "输入") || strstr(role, "密码") || strstr(role, "搜索");
     int is_click = !strcmp(role, "按钮") || !strcmp(role, "按钮(role)") || !strcmp(role, "链接")
@@ -489,7 +532,7 @@ static char *run_gen(const char *json_in) {
 #define P(...) do { if (o < sizeof(t1) - 1) { int _w = snprintf(t1 + o, sizeof(t1) - o, __VA_ARGS__); if (_w > 0) o += (size_t)_w; if (o >= sizeof(t1)) o = sizeof(t1) - 1; } } while (0)
     P("【元素分析】\n");
     P("  目标   : <%s>  (depth=%d)\n", t->tag, t->depth);
-    if (best > 0) P("  父级   : <%s>\n", nd[0].tag);
+    if (best > 0 && strcasecmp(nd[0].tag, t->tag)) P("  父级   : <%s>\n", nd[0].tag);
     if (purpose[0]) P("  用途猜测: %s\n", purpose);
     if (t->cls[0])  P("  class  : %s\n", t->cls);
     if (tc[0])      P("  关键class: %s%s\n", tc, tuns ? "  ⚠ 看起来是构建生成的随机名（换版本会变），不建议作为主要定位" : "（语义稳定）");
@@ -509,9 +552,13 @@ static char *run_gen(const char *json_in) {
     if (tuns)      P("  ✘ class 含随机后缀 → 换版本就失效，优先用 name/aria/文本定位\n");
     if (xptxt[0])  P("  △ 文本定位：多语言站/文案改动会失效，但可读性最好\n");
     if (t->aria[0]) P("  ✔ aria-label 无障碍属性，通常稳定\n");
-    if (!t->id[0] && !t->nm[0] && !t->aria[0] && !xptxt[0])
-        P("  △ 只有 class/tag 可依：建议在外面再包一层父级限定（例如 //%s//%s），否则可能命中多个同类元素\n",
-               best > 0 ? nd[0].tag : t->tag, t->tag);
+    if (!t->id[0] && !t->nm[0] && !t->aria[0] && !xptxt[0]) {
+        if (best > 0 && strcasecmp(nd[0].tag, t->tag))
+            P("  △ 只有 class/tag 可依：外面再包一层父级限定更稳（例如 //%s//%s），"
+              "否则可能命中多个同类元素\n", nd[0].tag, t->tag);
+        else
+            P("  △ 只有 tag 可依：这个选择器很可能命中多个同类元素，建议手工补父级或文本条件\n");
+    }
 
     if (!strcmp(want, "type") && !is_input) {
         P("\n⚠ 这不是输入框（%s），不能 send_keys\n", role);
@@ -520,6 +567,13 @@ static char *run_gen(const char *json_in) {
     }
     if (!strcmp(want, "click") && is_input)
         P("\n⚠ 这是输入框：click 只等于聚焦，输入请用 send_keys（下方也给了）\n");
+    if (!strcmp(want, "select") && !is_select)
+        P("\n⚠ 这不是 <select>（%s），要选选项一般是先点开再点文字（下方 click 段）\n", role);
+    if (strcmp(action, "auto") && strcmp(action, "type") && strcmp(action, "click")
+        && strcmp(action, "select") && strcmp(action, "hover") && strcmp(action, "scroll")
+        && strcmp(action, "get_text"))
+        P("\n⚠ 不认识的 action '%s'，按 get_text 处理（支持 auto/type/click/select/hover/scroll/get_text）\n",
+          action);
 
     P("\n【定位（按推荐顺序）】\n");
     if (t->id[0])    P("  1. By.ID            : %s\n", t->id);
@@ -538,12 +592,17 @@ static char *run_gen(const char *json_in) {
     P("def find(driver):\n");
     P("    try:\n");
     P("        return WebDriverWait(driver, 10).until(\n");
-    P("            EC.presence_of_element_located((By.CSS_SELECTOR, \"%s\")))\n", css);
+    P("            EC.presence_of_element_located((By.CSS_SELECTOR, %s)))\n", pystr(css, qlit, sizeof(qlit)));
     P("    except Exception:\n");
     P("        return WebDriverWait(driver, 5).until(\n");
-    P("            EC.presence_of_element_located((By.XPATH, \"%s\")))\n\n", xp);
+    P("            EC.presence_of_element_located((By.XPATH, %s)))\n\n", pystr(xp, qlit, sizeof(qlit)));
     P("el = find(driver)\n");
-    if (!strcmp(want, "type") && is_input) {
+    if (!strcmp(want, "hover")) {
+        P("from selenium.webdriver.common.action_chains import ActionChains\n");
+        P("ActionChains(driver).move_to_element(el).perform()\n");
+    } else if (!strcmp(want, "scroll")) {
+        P("driver.execute_script(\"arguments[0].scrollIntoView({block:'center'})\", el)\n");
+    } else if (!strcmp(want, "type") && is_input) {
         P("el.clear()\n");
         P("el.send_keys(\"要输入的内容\")\n");
         P("# 回车提交：el.send_keys(Keys.RETURN)\n");
@@ -558,21 +617,30 @@ static char *run_gen(const char *json_in) {
         P("    # 被遮挡/动画中 → 滚动到可见再点，仍不行就 JS 点\n");
         P("    driver.execute_script(\"arguments[0].scrollIntoView({block:'center'})\", el)\n");
         P("    driver.execute_script(\"arguments[0].click()\", el)\n");
-        if (!strcmp(role, "图标") && best > 0)
-            P("# 图标本身常不可点，点父级更稳：\n#   driver.find_element(By.TAG_NAME, \"%s\").click()\n", nd[0].tag);
+        if (!strcmp(role, "图标") && xpin[0])
+            P("# 图标本身常不可点，点父级更稳：\n#   driver.execute_script(\"arguments[0].click()\", el.find_element(By.XPATH, '..'))\n");
     } else {
         P("print(el.text)\n# 取属性：el.get_attribute(\"href\") / \"value\" / \"src\"\n");
     }
     P("\n【JS 兜底（绕过遮挡、适配 RxVue 受控组件）】\n");
-    P("driver.execute_script(\"\"\"\n  const el = document.querySelector('%s');\n  el.scrollIntoView({block:'center'});\n", css);
-    if (is_input)
+    /* 选择器走 arguments[0] 传进去，不写进 JS 字符串里 ——
+       [name='wd'] 这类单引号选择器直接拼进 document.querySelector('...')
+       会提前闭合引号，生成出来的脚本一跑就 SyntaxError。 */
+    P("driver.execute_script(\"\"\"\n  const el = document.querySelector(arguments[0]);\n"
+      "  el.scrollIntoView({block:'center'});\n");
+    if (!strcmp(want, "hover"))
+        P("  el.dispatchEvent(new MouseEvent('mouseover', {bubbles:true}));\n"
+          "  el.dispatchEvent(new MouseEvent('mouseenter', {bubbles:true}));\n");
+    else if (!strcmp(want, "scroll"))
+        P("  /* 上面一句已经把它滚到视口中间 */\n");
+    else if (is_input)
         P("  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;\n"
                "  setter.call(el, '要输入的内容');\n"
                "  el.dispatchEvent(new Event('input', {bubbles:true}));\n"
                "  el.dispatchEvent(new Event('change', {bubbles:true}));\n");
     else
         P("  el.click();\n");
-    P("\"\"\")\n");
+    P("\"\"\", %s)\n", pystr(css, qlit, sizeof(qlit)));
     P("\n【常见坑】\n");
     P("  · 元素在 iframe 里 → 先 driver.switch_to.frame(...)\n");
     P("  · 点击无反应 → 可能被遮罩层挡住：先关弹窗或 JS click\n");
@@ -582,20 +650,28 @@ static char *run_gen(const char *json_in) {
 #undef P
 
     static char jout[52000];
+    char ans[700];
+    if (purpose[0]) snprintf(ans, sizeof(ans), "%s（%s） → %s", role, purpose, want);
+    else            snprintf(ans, sizeof(ans), "%s → %s", role, want);
+
     size_t j = 0;
-    j += snprintf(jout + j, sizeof(jout) - j,
-        "{\"ok\":1,\"tag\":\"%s\",\"role\":\"%s\",\"purpose\":\"%s\","
-        "\"answer\":\"%s%s%s → %s\",\"text\":\"",
-        t->tag, role, purpose, role, purpose[0] ? "（" : "", purpose, want);
-    for (size_t k = 0; t1[k] && j + 8 < sizeof(jout); k++) {
-        unsigned char c = (unsigned char)t1[k];
-        if (c == '"' || c == '\\') { jout[j++] = '\\'; jout[j++] = (char)c; }
-        else if (c == '\n') { jout[j++] = '\\'; jout[j++] = 'n'; }
-        else if (c == '\t') { jout[j++] = '\\'; jout[j++] = 't'; }
-        else jout[j++] = (char)c;
-    }
+#define JR(str) do { for (const char *_p = (str); *_p && j + 2 < sizeof(jout); _p++) \
+        jout[j++] = *_p; } while (0)
+#define JV(str) do { for (const char *_p = (str); *_p && j + 8 < sizeof(jout); _p++) { \
+        unsigned char _c = (unsigned char)*_p;                     \
+        if (_c == '"' || _c == '\\') { jout[j++] = '\\'; jout[j++] = (char)_c; } \
+        else if (_c == '\n') { jout[j++] = '\\'; jout[j++] = 'n'; } \
+        else if (_c == '\t') { jout[j++] = '\\'; jout[j++] = 't'; } \
+        else jout[j++] = (char)_c; } } while (0)
+    JR("{\"ok\":true,\"tag\":\"");   JV(t->tag);
+    JR("\",\"role\":\"");            JV(role);
+    JR("\",\"purpose\":\"");         JV(purpose);
+    JR("\",\"answer\":\"");          JV(ans);
+    JR("\",\"text\":\"");            JV(t1);
+    JR("\"}");
+#undef JR
+#undef JV
     jout[j] = 0;
-    snprintf(jout + j, sizeof(jout) - j, "\"}");
     return strdup(jout);
 }
 

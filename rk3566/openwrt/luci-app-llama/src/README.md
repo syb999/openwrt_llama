@@ -108,26 +108,116 @@ Office 三种是纯 C，PDF 交给 pypdf —— 但脚本内嵌在插件里生�
 
 写操作依赖 `python-docx` / `openpyxl` / `python-pptx`（PDF 还要 `pypdf`）。
 
+### 登录成功顺手把"页面自己发的请求"带出来
+
+`autologin` / `login` 成功后会读 `window.__bz_req`（JS_HOOK 抓的 XHR/fetch），
+返回 `requests` / `request_count` / `best` / `curl`，并落盘
+`*_headers.json` + `*_curl.sh`。**X-Sign / X-Token 这种 JS 现算的头就在这儿** ——
+curl 自己算不出来的东西，只能让页面跑一遍再抄。
+
 ## browser 插件（登录态网站）
 
 免登录的页面用 `curl` 就够；这个插件专治需要登录的站点。
 
 ```
 probe      {"op":"probe","url":"https://x.com/login"}
-           → inputs[{i,type,name,label,placeholder}] / buttons[{i,text}] / captcha
+           → inputs[{i,type,name,label,placeholder}] / buttons[{i,text}]
+             / tabs[{i,text,active}]（扫码登陆/密码登陆 这类切换入口）
+             / qr{present,loaded,src} / captcha / net_fail / js_errors
 autologin  {"op":"autologin","url":"...","user":"账号","pass":"密码"}
            → 自动猜账号/密码框 → 填 → 点登录 → 返回 cookies
 login      {"op":"login","url":"...","steps":[{act:fill,i:0,value:..},{act:click,i:0}]}
            → 需要先切 tab / 有 iframe 时用这个精确控制
+             steps 里的 click 也可以给 text（按可见文字点，如 {"act":"click","text":"密码登陆"}），
+             fill 可以给 field（按 placeholder/name/id 片段找，如 {"act":"fill","field":"密码",...}）
 cookie     {"op":"cookie","url":"..."}        直接导出 cookie
 shot       {"op":"shot","url":"...","path":"/tmp/a.png"}
 ```
+
+#### login 的等待参数（页面慢就调它）
+
+每一步 click 之后不再只 sleep：会判断这次点击是"同页跳转"还是"待弹出的新窗口"，
+然后等页面真的可用（`readyState` + body 有内容，最多 `wait_ready` 秒，默认 12）：
+
+```
+{"act":"click","text":"操作台","wait_for":"机构","wait_ready":15,"sec":1}
+                              ↑ 等这段文字出现   ↑ 最多等几秒   ↑ 最短 sleep
+```
+另外 `win_wait`（可选）只影响"每一步点完立刻查新窗口"那段；延迟 pop 出来的窗口
+靠 pending 机制在下一步/收尾时收，不需要你手工加 sleep。
+
+### 登录成功后继续点页面里的东西（点「操作台」这类菜单）
+
+用 `login` 的 steps 把"登录 + 点菜单"排成一条流水线（同一个浏览器进程里跑完，
+cookie 一直在），最后停在目标页，返回 `final_url` / `title` / `page_text` / `shot`：
+
+```
+{"op":"login","url":"https://192.168.1.8/login.htm",
+ "steps":[
+   {"act":"click","text":"密码登录"},                       ← 切到账号密码
+   {"act":"fill","field":"手机号","value":"账号"},
+   {"act":"fill","field":"密码","value":"密码"},
+   {"act":"click","text":"登录"},
+   {"act":"wait","sec":3},
+   {"act":"click","text":"操作台"},                         ← 登录后点菜单
+   {"act":"wait","sec":2}]}
+```
+
+拿到的是：`final_url=https://192.168.1.8/console.htm?id=2`、
+`title=操作台`、`page_text=操作台 当前机构 id=2 …`，外加登录态 `cookie_header`。
+`<a href="javascript:chageOrgan('2')">操作台</a>` 这种"href 里是 JS 函数"的写法
+也能点（`_click_text_real` 先真实鼠标点，不行再 `el.click()`）；
+`<input type="button" value="登录">` 这种按钮文字在 value 里的也认。
+
+点了会 `window.open` 出新标签页的菜单：click 之后会自动切到新窗口（结果里
+`steps[i].new_window=true`），后面的步骤和 `final_url` 都在新页面上。
+要连"这页发了哪些请求"一起抓，用 `hunt`（见下）；纯后端渲染的页面不会有 XHR，
+这种时候 hunt 会返回 `final_url` + `page_text` 并说明"没有可抄的请求头"。
 
 框架对"账号=X 密码=Y 登录 http://..."这种任务会直接走 autologin，不经过模型
 （3B 组不出 steps，实测两轮都传空 url）。
 
 坑（都在 `browse.py` 里）：
 
+- **HTTPS 自签证书**：不加 `--ignore-certificate-errors`（+ `acceptInsecureCerts`），
+  chrome 停在证书警告页（`title="隐私设置错误" / "Your connection is not private"`），
+  页面根本没渲染 —— 现象就是 probe 一片空白、连二维码都不出来。
+  最常见的"插件没反应"根因。
+- **https 页面里的 http iframe**（二维码框可能写成 `http://x.x.x.x/qrcode`）：
+  默认按 mixed content 拦掉，二维码面板是空的。加了 `--allow-running-insecure-content`，
+  probe 会把这种 iframe 报成 `qr{kind:"iframe", loaded:false, src:"http://…"}`。
+  密码登录不需要它。
+- **站点用 alert() 报错**（"密码错误"、"安全组件初始化失败"）：alert 会阻塞页面 JS 线程，
+  不收掉的话之后每次 `execute_script` 都超时，表现是"点了登录再也不返回"。
+  `_drain_alerts()` 在每个关键动作前后把弹窗收掉，文字带进结果的 `alerts` 字段，
+  并拼进页面文字参与"密码错/验证码错"的归因。
+- 每个结果都带 `ver` 字段（`SCRIPT_VER`）：装没装上新版一眼就能看出来。
+- **生成的复现脚本 / curl 都要像真浏览器**：`make_driver()` 里带
+  `--user-agent=<Chrome/154 桌面版>`、`--lang=zh-CN`、`--ignore-certificate-errors`、
+  `--disable-blink-features=AutomationControlled`，并用 CDP 注掉
+  `navigator.webdriver`、补 `plugins/languages`；curl 里缺 UA 时自动补
+  `-H 'User-Agent: …'` + `Accept-Language`（不少网关只认浏览器 UA，缺了直接 403）。
+- **点开新页面/新标签页**：`_wait_new_window()` 轮询（最多 4 秒）等新窗口出现再切过去 ——
+  真实门户常是"点完先发个 XHR/校验，1~2 秒后才 window.open"，只查一次会漏，
+  漏了后面所有步骤都在旧页面上跑、`final_url` 也是旧地址。为了让流程不每次都白等 4 秒：
+  点击后先看 0.6 秒，没出现就把句柄记成 pending，在**下一步开始前**（0.9 秒）或
+  **收尾时**（4 秒）再收；切过去后把新地址写回那一步的 `url`。autologin 提交后
+  如果站点另开标签页进首页，也会切过去。
+- **点了菜单只是"内容 frame 换页"**（门户最常见的形态：顶层 URL 一直不变）：
+  `_after_click()` 会记录**每个 frame 的指纹**，点完轮询哪一层变了就切进那一层，
+  后面几步都在新内容里执行；`wait_for` 给一段目标页才有的文字时会跨 frame 找它并切过去。
+  结果里 `steps[i].frame=[1]` 表示在那层点/换的页，`frame_url` 是 frame 自己的地址
+  （`final_url` 还是外层 frameset 的地址，别被它骗了）。
+- **菜单在 `<frameset>` / iframe 里**：`_click_text_anywhere()` 先在当前文档点，找不到就
+  逐层钻进 frame 点，并**停在那层 frame**（后面的 `fill` 用的是当前文档的 `window.__bz_in`
+  下标，跑回主文档就点空）。旧首页几乎都是"top 菜单 + main 内容"两帧。
+- **复现脚本要把"切 tab"也写进去**：扫码登录页的密码面板默认 `display:none`，
+  脚本里只 fill 不先点「密码登录」，跑起来就是 `ElementNotInteractableException`。
+  `_render_script` 现在会按 `filled.tab_clicked` 补上这一步，元素选择器也用
+  probe 里识别到的那份（按 `filled.btn_i` 取按钮，别用登录后的页面，索引对不上）。
+- 生成脚本里的 JS **不能出现反斜杠**：它是"模板 → 落盘 → 再被 Python 解析一次"，
+  `'\\t'` 走两遍会变成真正的制表符，JS 直接 SyntaxError。要 tab/换行/全角空格
+  一律用 `String.fromCharCode(9/10/12288)`。
 - **不能传 `--user-data-dir`**：chroot 里 chromedriver 找不到 DevToolsActivePort，
   60 秒后报 `unable to discover open pages`。所以会话无法跨进程复用，
   登录流程必须一次跑完。
@@ -139,22 +229,72 @@ shot       {"op":"shot","url":"...","path":"/tmp/a.png"}
 - `execute_script` 的脚本是函数体，IIFE 要写 `return (...)`；带参数的
   箭头函数不能 `return (arg) => {...}`（那只返回了函数），要用 `arguments[0]`。
 - 可用内存 < 350MB 直接拒绝；chrome 起来要 300MB 上下。
-- 200 秒 alarm 兜底，页面卡死自动 kill。
+- 200 秒 alarm 兜底，但 **alarm 必须装在 fork 出来的子进程里**（`execv` 之前）：
+  agent 没装 SIGALRM 处理器，装在父进程的话默认动作是把整个 agent 杀掉，
+  而不是让这次调用返回"超时"。现在超时会返回明确错误、父进程不受影响。
+- 内嵌脚本**落盘再跑**（`/tmp/browse/browse.py`），不走 `python3 -c`：
+  Linux 单个参数上限 128KB（`MAX_ARG_STRLEN`），这份源码已经 130KB 出头，
+  用 `-c` 传会 E2BIG，现象是"找不到 python3"。
+- **登录框在 `<frame>` / 嵌套 frame / 点击才展开的面板里**：只找 `iframe` 会
+  一个输入框都拿不到（报"没探到输入框"）。`_frames()` 用 `iframe, frame, object, embed`
+  选择器并支持套两层；`_open_form` 最后一级兜底按文字**真实点击**
+  （不要求 `cursor:pointer`，老系统把"登录"写成 `<span onclick=...>`）。
+  另外：表单在 frame 里时，判断"登没登进去"必须**回同一个 frame**（`_enter_frame`），
+  在主文档上判会把"还停在登录页"误判成成功。
+- **探不到输入框时不直接报错**，先 `_deep_sweep()` 再挖三轮：①再等 6 秒
+  （SPA 慢渲染）②切到其它标签页/弹窗（`window.open` 开的登录页）
+  ③数 frame 标签 + CDP `DOM.getDocument{pierce:true}` 看 closed shadow DOM。
+  都不行才失败，并把证据写进 `diag`（url/title/elems/forms/html_len/html_head/
+  frames/windows/shadow_roots/shadow_inputs/clicked）。
+- **默认停在扫码登录的页面**（登录框只有二维码，整页没有一个 input，probe 看起来是"空白数据"）：
+  这种页面的入口是标题栏那两个 `<a href="javascript:;" class="log_form_title">扫码登陆</a> /
+  `<a class="log_form_title">密码登陆</a>`，它们不在 `<button>` 列表里、也不一定有
+  `cursor:pointer`。现在 JS_PROBE 单独按可见文字收一遍（`tabs`，标当前选中 `active`），
+  `_switch_to_password()` 负责点「密码登陆 / 账号登录 / 账号密码登录」切过去，
+  再重新探测；点之前先 `_isTrusted` 的真实鼠标点击，不行再 JS `el.click()`。
+  文字比较统一走 `_nt()`：去空白、小写、**登陆→登录**，所以站点写"密码登陆"也能命中。
+  tab 在 iframe 里时按 path 进 frame 里点（`_mode_tabs()`）。
+- **白屏/二维码不出来的原因要能说出来**：JS_HOOK 里挂了 `error` 捕获（资源错误不冒泡，
+  必须 capture 阶段），probe 返回 `net_fail`（哪个 img/script 挂了）和 `js_errors`；
+  `qr{present,loaded}` 说明二维码到底渲染没有。这样"连二维码都没加载"就能直接归因到
+  CDN/外链取不到，而不是一句"没探到输入框"。
+- **`_cdp_shadow_count` 只认站点自己的 shadow root**：Chrome 给表单控件自带的
+  `user-agent` shadow root 要排除，否则"收起面板里有两个 display:none 的 input"
+  会被误判成 closed shadow DOM，走错分支还报"CDP 输入没成功"。
+- **`FIND_HIT_JS` / `FIND_CLICK_JS` 只留最内层元素**：`<div><button>登 录</button></div>`
+  里父容器和按钮文字一样，两边都命中；点父容器没有任何反应（实测点了没登录）。
+- **`_guess_fields` 的提交按钮按位置加权**：弹窗式登录页上，header 的「登录」入口和
+  表单里的「登录」按钮文字完全一样，现在优先选密码框正下方、同一列的那个。
+- **密码框是 `type=text` 的站点**（自己画圆点掩码）：`_pw_like()` 按 name/id/placeholder
+  里的 pass/pwd/密码 认，不再直接判"没有密码框"。
+- **closed shadow DOM 里的登录框**（JS 和 `find_element` 都摸不到）：自动走
+  `_login_shadow()` —— CDP 穿透列出 input → `DOM.focus` + `Input.insertText` 填值 →
+  `Runtime.callFunctionOn` 读回校验 → 聚焦密码框发真回车提交。
+  判成功看 cookie，另外用页面文字里的"密码错误"类提示兜住假成功。
 
 autologin 的内部流程：
 
-1. 打开页面 → 探测主文档；没表单就**遍历 iframe**（很多站点把登录框放 iframe 里）
-2. 还没表单 → **循环点开登录入口**（最多 4 步）：先找 `账号登录 / 密码登录` 这类 tab，
+1. 打开页面 → 探测主文档；没表单就**遍历 frame / iframe**（`<frame>` 也算，
+   老 JSP/ASP 后台用 `<frameset>`；支持套两层）。很多站点把登录框放 iframe 里
+2. 还没表单 → 先把「扫码/短信登录」切到账号密码：`_switch_to_password()` 点
+   `密码登陆 / 密码登录 / 账号登录 / 账号密码登录`（文字比较走 `_nt()`，登陆=登录；
+   tab 在 iframe 里就按 path 进去点）。切完密码框还不出来，再
+   **循环点开登录入口**（最多 4 步）：先找 `账号登录 / 密码登录` 这类 tab，
    再找 `登录 / 注册 / Sign in` 这类入口。真实站点常见两步——先点 header 的"登录"
    打开弹窗，再点"账号登录"切 tab，每次点完重新探测
 3. 猜账号框（type=password 定密码，其余按 name/label/placeholder 里的
    user/account/phone/email/账号/手机 等词定账号）
-4. 填表（受控组件用 value setter + 派发 input 事件）→ 点登录按钮（跳过 tab）
+4. 提交按三级走，每一级都要先证明"上一级没生效"（URL/cookie/页面文字没变）：
+   **真实鼠标点击**（ActionChains，isTrusted=true，前端判 `isTrusted` 的站点只认这个）
+   → JS `el.click()`（能穿遮挡）→ **在密码框按回车**（表单原生提交）。
+   页面上找不到提交按钮时直接走回车，绝不乱点按钮列表第 0 个
+   （那通常是"注册/忘记密码"，一点就跳出登录页）
 5. 五个信号判断登录成没成：有没有 session 类 cookie、**localStorage 里有没有
    token**（现代 SPA 常不写 cookie 只存 localStorage）、URL 变没变、离开登录页没有、
    页面上有没有"退出/我的"
 6. 返回 `cookies` + `cookie_header`（curl 的 Cookie 头）+ `storage`
    （localStorage / sessionStorage 全量，SPA 的 token 在这）
+   + `filled.submit_via`（这次是哪一级提交成功的）
 
 实测（7 个不同布局的模板，`tests/gen_login_pages.py` 可重建）：
 
@@ -590,8 +730,19 @@ pypdf / docx / openpyxl / pptx）。`ppocr` 是 `/usr/bin/ppocr`
 
 ## 改内嵌脚本
 
-`py_write.h` / `py_browse.h` 都是 Python 脚本转义成 C 字符串的产物。
-仓库里没有原始的 `.py`（保持"板上零 .py"），改的逻辑是这样：
+`py_write.h` / `py_browse.h` 都是 Python 脚本转义成 C 字符串的产物，板上零 `.py`。
+
+**browser 插件的源文件就是 `tests/browse_ref.py`**（3140 行，完整可读），改完跑：
+
+```sh
+python3 tests/mk_py_header.py      # browse_ref.py → py_browse.h
+make clean && make                 # browser.so 依赖 py_browse.h，必须重编
+```
+
+别手改 `py_browse.h` —— 那是转义后的 C 字符串，改一处漏一处，两边一漂板上跑的还是旧的。
+`mk_py_header.py` 的输出和 header 逐字节可比（拿它反解回 .py 能 diff 出零差异）。
+
+`py_write.h` 那份还没有对应的 .py 源，补的逻辑是这样：
 
 1. 写一份新的 Python 脚本，接口照旧：
    - `sys.argv[1]` 是 op（`text` / `xlsx` / `docx` / `pptx` / `pdf` …）
@@ -614,7 +765,7 @@ EOF
 
 3. `make clean && make`（`doc.so` 依赖 `py_write.h`，会重编）
 
-要从 `py_browse.h` 反解回 `.py` 再改（脚本删了但内容都在头文件里）：
+万一 `.py` 丢了，也可以从 `py_browse.h` 反解回来：
 
 ```sh
 python3 - <<'EOF'

@@ -351,7 +351,7 @@
            border-radius:7px;
            font-family:ui-monospace,Menlo,Consolas,monospace;font-size:calc(14px * var(--fs));
            line-height:1.85;white-space:pre-wrap;overflow-wrap:anywhere;
-           word-break:normal;margin:0;
+           word-break:normal;margin:0;max-height:300px;overflow:auto;
            border-left:2px solid rgba(143,240,200,.25)}
   .cpbtn{position:absolute;top:7px;right:7px;padding:3px 9px;border-radius:5px;
          border:1px solid rgba(143,240,200,.35);background:rgba(143,240,200,.10);
@@ -2575,28 +2575,35 @@
   /* 插件使用说明。每个操作都带：干什么（文字）+ 可直接复制的 JSON 命令。
      说明放前端而不是 C 里 —— 这些文字塞进 prompt 会把上下文撑爆，
      desc 那 26 个字给模型看就够了，详细用法只在用户点开时加载。 */
+  /* 命令统一用这把尺子打出来：JSON.stringify(obj, null, 2)，再把"只有标量字段的
+     小对象"（steps 的每一步）收成一行 —— 不然七八步展开成四十行，手机上根本看不完。
+     手写字符串最容易出两种事：一是 \n 变成"反斜杠+n"直接显示给用户，
+     二是引号转义错一层，粘出去就不是合法 JSON。 */
+  var JC = function (o) {
+    return JSON.stringify(o, null, 2).replace(
+      /\{\n((?:[ \t]+"[^{}\n]*\n)+?)[ \t]+\}/g,
+      function (m, body) {
+        var parts = body.split("\n").map(function (l) { return l.trim(); })
+                        .filter(Boolean);
+        return "{" + parts.join(" ") + "}";
+      });
+  };
+
   var PLUG_HELP = {
     browser: {
       what: "用真实浏览器（chrome + selenium）打开网站，在登录态下操作页面，并把页面自己发出的请求头抓下来。很多站点的签名（X-Sign / X-Token）是 JS 现算的，逆向极难，让浏览器跑一遍再抄走是最省事的路子。跑完自动生成一份能独立运行的 Python 复现脚本。",
       ops: [
-        {n: "gen", d: "把「检查元素」复制的标签变成 Selenium 定位+操作代码：CSS / XPath（id、name、class、placeholder、text）/ JS 三套，并按元素类型自动给 type、click、select、hover、滚动、取文本的代码。不启浏览器、不走模型，1 秒出结果",
-         c: '{"op":"gen","html":"<input type=\\"text\\" name=\\"wd\\" class=\\"search-input\\">","action":"type"}'},
-        {n: "probe", d: "只看不动：把页面上重要元素全探一遍。每个输入框/按钮都给 CSS 选择器、XPath、能不能点到（hit）、是不是靠 JS 事件绑定（jsOnly）、在哪个 iframe 里（frame）。JS 实现的按钮没有 href/onclick，用 XPath 按文字定位最稳。",
-         c: '{"op":"probe","url":"https://x.com/login","wait":8}'},
-        {n: "autologin", d: "自动找账号框和密码框 → 填 → 点登录 → 返回 cookie 和「到底登没登进去」的判据。密码错会立即停止不重试。",
-         c: '{"op":"autologin","url":"https://x.com/login","user":"账号","pass":"密码"}'},
-        {n: "hunt", d: "登录后按 flow 逐级点菜单，走到目标页，抄下它发出的请求头。这是拿签名参数的正式用法。",
-         c: '{"op":"hunt","url":"https://x.com/login","user":"账号","pass":"密码",\n "flow":[{"act":"login","note":"登录"},{"act":"click","text":"订单管理"},\n         {"act":"capture","note":"目标页"}]}'},
-        {n: "drag", d: "拖拽 / 拼图滑块验证码。auto=true 从背景图自动识别缺口；也可以 distance 直接给要拖多少像素。",
-         c: '{"op":"drag","url":"https://x.com/login","auto":true}'},
-        {n: "captcha", d: "只识别页面上那张图片验证码，不登录。认不出会把图存下来给你看。",
-         c: '{"op":"captcha","url":"https://x.com/login"}'},
-        {n: "cookie", d: "导出当前登录态的 cookie 和 localStorage，拿去给 curl 插件复用。",
-         c: '{"op":"cookie","url":"https://x.com/home"}'},
-        {n: "shot", d: "给页面截个图，存到 /tmp/llama_agent/shots/。",
-         c: '{"op":"shot","url":"https://x.com/login"}'}
+        {n: "gen", d: "把「检查元素」复制的标签变成 Selenium 定位+操作代码：CSS / XPath / JS 三套，按元素类型自动给 type、click、select、hover、滚动、取文本。不启浏览器、不走模型，1 秒出结果。", c: JC({op: "gen", html: '<input type="text" name="wd" class="search-input">', action: "type"})},
+        {n: "probe", d: "只看不动：把页面探一遍，给每个输入框/按钮的 CSS、XPath、能不能点到（hit）、是否靠 JS 绑定（jsOnly）、在哪个 iframe。另给 tabs（扫码/密码这类切换入口）、qr（二维码出来没有、是不是 http iframe）、net_fail（哪个外链没加载）、text_hits（页面上跟登录有关的文字）、alerts（弹过的 alert）。默认停在扫码登录的页面会自动点「密码登录」切过去再探。", c: JC({op: "probe", url: "https://192.168.1.8/newportal/login_gb.jsp", wait: 8})},
+        {n: "autologin", d: "自动找账号框和密码框 → 填 → 点登录 → 返回 cookie、四项登录判据，以及页面自己发出的请求（含 X-Sign/X-Token 这类 JS 现算的头，附可直接用的 curl）。扫码/短信默认页会自动点密码方式切过去；密码错立即停止不重试。内网自签 HTTPS 证书自动忽略。", c: JC({op: "autologin", url: "https://192.168.1.8/newportal/login_gb.jsp", user: "13800000000", pass: "你的密码"})},
+        {n: "login", d: "按 steps 一步步来：切 tab / 填表 / 点按钮 / 等页面 / 继续点菜单。登录后想进某个页面（比如点「操作台」）就把它排成一步 click。结果返回 final_url、frame_url（内容在 frame 里时的真实地址）、title、page_text、截图和登录态 cookie；点开会新开窗口（含延迟 1~2 秒才 pop 出来的）会自动切过去继续下一步，页面慢会自动等到渲染完（可用 wait_ready / wait_for 调）；菜单在 frameset/iframe 里也能点。steps 里 new_window=true 表示那一步换了页面。", c: JC({op: "login", url: "https://192.168.1.8/newportal/login_gb.jsp", steps: [{act: "click", text: "密码登录"}, {act: "fill", field: "手机号", value: "13800000000"}, {act: "fill", field: "密码", value: "你的密码"}, {act: "click", text: "登录"}, {act: "wait", sec: 3}, {act: "click", text: "操作台"}, {act: "wait", sec: 2}]})},
+        {n: "hunt", d: "登录后按 flow 逐级点菜单走到目标页，抄下它发出的请求头 + body，并生成可直接用的 curl（带 User-Agent）。是拿签名参数（X-Sign / X-Token）的正式用法；目标页是后端渲染、没有 XHR 时返回 final_url + page_text 并说明。", c: JC({op: "hunt", url: "https://192.168.1.8/newportal/login_gb.jsp", user: "13800000000", pass: "你的密码", flow: [{act: "login", note: "登录"}, {act: "click", text: "操作台", note: "进操作台", sec: 2}, {act: "capture", note: "目标页"}]})},
+        {n: "captcha", d: "只识别页面上那张图片验证码，不登录。认不出会把图存下来给你看。", c: JC({op: "captcha", url: "https://x.com/login"})},
+        {n: "drag", d: "拖拽 / 拼图滑块验证码。auto=true 从背景图自动识别缺口；也可以 distance 直接给要拖多少像素。", c: JC({op: "drag", url: "https://x.com/login", auto: true})},
+        {n: "cookie", d: "导出当前登录态的 cookie 和 localStorage，拿去给 curl 插件复用。", c: JC({op: "cookie", url: "https://x.com/home"})},
+        {n: "shot", d: "给页面截个图，存到 /tmp/llama_agent/shots/。", c: JC({op: "shot", url: "https://x.com/login"})}
       ],
-      note: "账号或密码错会立即停止，不再重试（防锁号/锁 IP），只有验证码认错才换一张再试。reCAPTCHA / hCaptcha 过不去。每次跑完结果下方都会给下载：复现脚本、请求头 JSON、curl 命令。"
+      note: "命令都是缩进好的多行 JSON，点「复制」整段黏进聊天框发出去就行。账号或密码错会立即停止、不再重试（防锁号/锁 IP），只有验证码认错才换一张。reCAPTCHA / hCaptcha 过不去。内网自签证书已自动忽略；https 页面里嵌 http 的扫码框会被浏览器按 mixed content 拦掉（密码登录不受影响）。结果里带 ver 字段（如 2026-12-03.d click），可据此确认跑的是哪个版本。生成的复现脚本和 curl 都带真实 Chrome UA + 反自动化特征（navigator.webdriver 已抹掉）。"
     },
 
     curl: {
