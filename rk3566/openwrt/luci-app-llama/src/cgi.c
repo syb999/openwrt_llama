@@ -851,6 +851,71 @@ static char *plug_run(const char *plugin, const char *req) {
 }
 
 static int g_noocr = 0;      /* ?upload=1&noocr=1：图片只存不 OCR */
+static int g_noasr = 0;      /* ?upload=1&noasr=1：音频只存不转写（会议记录走后台任务） */
+static int g_raw = 0;        /* ?upload=1&raw=1：大文件分片，请求体就是原始字节 */
+static long g_off = 0;       /* 分片写入偏移 */
+
+/* 音频时长（秒），ffprobe 读不到就返回 0 */
+static long audio_secs(const char *path) {
+    char esc[1400];
+    size_t j = 0;
+    for (const char *p = path; *p && j + 2 < sizeof(esc); p++) {
+        if (*p == '"' || *p == '\\' || *p == '$' || *p == '`') esc[j++] = '\\';
+        esc[j++] = *p;
+    }
+    esc[j] = 0;
+    char cmd[1600], line[64] = {0};
+    snprintf(cmd, sizeof(cmd),
+             "ffprobe -v error -show_entries format=duration -of default=nw=1:nk=1 \"%s\" 2>/dev/null",
+             esc);
+    FILE *p = popen(cmd, "r");
+    if (!p) return 0;
+    if (!fgets(line, sizeof(line), p)) line[0] = 0;
+    pclose(p);
+    return (long)atof(line);
+}
+
+
+/* ---------------- 大文件分片上传 ----------------
+ * 2 小时的 mp3 有几十 MB，走 base64 会膨胀 33% 且要整块进内存（MAX_BODY 24MB）。
+ * 页面把文件切成 4MB，POST 原始字节到 ?upload=1&raw=1&name=x&offset=N，
+ * 服务端按偏移写入同一个文件。 */
+static void do_raw_upload(const char *body, size_t len, const char *name) {
+    if (!name || !name[0]) { out_json("{\"ok\":0,\"error\":\"缺少文件名\"}"); return; }
+    /* 只允许平铺文件名：防 ../ 和子目录 */
+    const char *base = strrchr(name, '/');
+    base = base ? base + 1 : name;
+    if (!base[0] || strstr(base, "..")) { out_json("{\"ok\":0,\"error\":\"文件名不合法\"}"); return; }
+    for (const char *q = base; *q; q++) {
+        if (!(isalnum((unsigned char)*q) || *q == '.' || *q == '_' || *q == '-' || *q == ' '
+              || (unsigned char)*q >= 0x80)) {
+            out_json("{\"ok\":0,\"error\":\"文件名含有不支持的字符\"}"); return;
+        }
+    }
+    if (len == 0) { out_json("{\"ok\":0,\"error\":\"空分片\"}"); return; }
+    if (g_off < 0 || g_off > 2000L * 1024 * 1024) { out_json("{\"ok\":0,\"error\":\"偏移过大\"}"); return; }
+
+    char updir[512], path[768];
+    snprintf(updir, sizeof(updir), "%s/uploads", WORK_DIR);
+    mkdir_p(updir);
+    snprintf(path, sizeof(path), "%s/%s", updir, base);
+
+    FILE *f = fopen(path, g_off > 0 ? "r+b" : "wb");
+    if (!f) { out_json("{\"ok\":0,\"error\":\"写文件失败\"}"); return; }
+    if (g_off > 0 && fseek(f, g_off, SEEK_SET) != 0) {
+        fclose(f); out_json("{\"ok\":0,\"error\":\"定位偏移失败\"}"); return;
+    }
+    size_t w = fwrite(body, 1, len, f);
+    fflush(f);
+    long total = ftell(f);
+    fclose(f);
+    if (w != len) { out_json("{\"ok\":0,\"error\":\"写入不完整\"}"); return; }
+
+    char ep[1200], en[512];
+    jesc(ep, sizeof(ep), path);
+    jesc(en, sizeof(en), base);
+    out_json("{\"ok\":1,\"name\":\"%s\",\"path\":\"%s\",\"size\":%ld,\"chunk\":%ld}", en, ep, total, (long)len);
+}
 
 static void do_upload(const char *body) {
     char name[256] = {0};
@@ -907,14 +972,41 @@ static void do_upload(const char *body) {
      * 这样"传一段录音 → 直接问内容"就通了，跟图片走 OCR 是同一个套路。 */
     if (dot && (!strcasecmp(dot, ".mp3") || !strcasecmp(dot, ".wav")
                 || !strcasecmp(dot, ".m4a") || !strcasecmp(dot, ".ogg")
-                || !strcasecmp(dot, ".flac") || !strcasecmp(dot, ".aac"))) {
+                || !strcasecmp(dot, ".flac") || !strcasecmp(dot, ".aac")
+                || !strcasecmp(dot, ".webm") || !strcasecmp(dot, ".mp4"))) {
+        /* noasr=1：长录音（会议）只存文件，转写交给 voice 的 minutes 后台任务，
+         * 避免这里同步跑 ASR 把 CGI 拖住几十秒到几分钟。 */
+        if (g_noasr) {
+            char ea[2048], en2[1024];
+            jesc(ea, sizeof(ea), path);
+            jesc(en2, sizeof(en2), name);
+            out_json("{\"ok\":1,\"name\":\"%s\",\"path\":\"%s\",\"file\":\"%s\","
+                     "\"chars\":0,\"bytes\":%d,\"kind\":\"audio\",\"plugin\":\"none\"}",
+                     en2, ea, ea, rn);
+            return;
+        }
         if (access("/opt/llama/agent/plugins/voice.so", R_OK) != 0
             || access("/opt/asr/asr_sherpa", X_OK) != 0) {
-            unlink(path);
-            out_json("{\"ok\":0,\"error\":\"不支持 %s：没装语音转文字（需要 voice 插件 + /opt/asr 识别程序）\"}", dot);
+            out_json("{\"ok\":0,\"path\":\"%s\",\"error\":\"不支持 %s：没装语音转文字（需要 voice 插件 + /opt/asr 识别程序）。文件已保留\"}",
+                     path, dot);
+            return;
+        }
+        /* 长录音别在这里同步转写：CGI 会挂着几分钟，页面像死掉。
+         * 超过 4MB（约 30 分钟 16kbps）引导到「设置→语音模型→会议记录」。 */
+        if (rn > 4 * 1024 * 1024) {
+            out_json("{\"ok\":0,\"path\":\"%s\",\"error\":\"录音有 %.1f MB，太长，同步转写会卡住页面。"
+                     "请到「设置 → 语音模型 → 会议记录」上传，后台分段转写并生成纪要。文件已保留\"}",
+                     path, rn / 1048576.0);
             return;
         }
         char dreq[900];
+        long dur = audio_secs(path);
+        if (dur > 180) {
+            out_json("{\"ok\":0,\"path\":\"%s\",\"error\":\"录音 %ld 秒，太长，同步转写会超过页面等待时间。"
+                     "请到「设置 → 语音模型 → 会议记录」上传（后台分段转写）。文件已保留\"}",
+                     path, dur);
+            return;
+        }
         snprintf(dreq, sizeof(dreq), "{\"op\":\"asr\",\"path\":\"%s\"}", path);
         char *dres = plug_run("voice", dreq);
         int okau = 0, chau = 0;
@@ -931,7 +1023,7 @@ static void do_upload(const char *body) {
             if (dj) json_free(dj);
         }
         if (!okau) {
-            unlink(path);
+            /* 失败也保留文件：用户还要重试（会议记录/换模型），删了就再也查不了 */
             char m2[300] = {0};
             if (dres) {
                 jval *dj2 = json_parse(dres, (char[64]){0}, 64);
@@ -940,7 +1032,10 @@ static void do_upload(const char *body) {
                 if (dj2) json_free(dj2);
             }
             free(dres);
-            out_json("{\"ok\":0,\"error\":\"语音转文字失败：%s\"}", m2[0] ? m2 : "没识别出内容");
+            char ep2[2048];
+            jesc(ep2, sizeof(ep2), path);
+            out_json("{\"ok\":0,\"path\":\"%s\",\"error\":\"语音转文字失败：%s（文件已保留，可用会议记录分段重试）\"}",
+                     ep2, m2[0] ? m2 : "没识别出内容");
             return;
         }
         free(dres);
@@ -1340,6 +1435,9 @@ int main(void) {
         else if (!strcmp(t, "name")) pname = v;
         else if (!strcmp(t, "url")) purl = v;
         else if (!strcmp(t, "noocr")) g_noocr = (v && v[0] == '1');
+        else if (!strcmp(t, "noasr")) g_noasr = (v && v[0] == '1');
+        else if (!strcmp(t, "raw")) g_raw = (v && v[0] == '1');
+        else if (!strcmp(t, "offset")) g_off = atol(v);
         else if (!strcmp(t, "status")) pstat = v;
         else if (!strcmp(t, "auto")) pauto = v;
         else if (!strcmp(t, "args")) pargs = v;
@@ -1465,7 +1563,10 @@ int main(void) {
         size_t blen = 0;
         char *body = read_body(&blen);
         if (!body) { out_json("{\"ok\":0,\"error\":\"请求体为空或过大\"}"); return 0; }
-        if (pupload && !strcmp(pupload, "1")) do_upload(body);
+        if (pupload && !strcmp(pupload, "1")) {
+            if (g_raw) do_raw_upload(body, blen, pname);
+            else do_upload(body);
+        }
         else do_task(body);
         free(body);
         return 0;

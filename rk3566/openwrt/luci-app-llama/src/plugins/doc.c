@@ -496,7 +496,9 @@ static char *run(const char *json_in) {
 static plugin_desc_t desc = {
     PLUGIN_API_VERSION,
     "doc",
-    "文档读写。读：PDF/Word/Excel/PPT/文本 → 纯文本；"
+    "文档读写。pptx 四种风格：project 项目介绍 / tutorial 教程 / art 艺术 / report 业务报告，"
+    "背景母题 7 种可轮换或指定。"
+    "读：PDF/Word/Excel/PPT/文本 → 纯文本；"
     "写：生成或修改 docx/xlsx/pptx/pdf/纯文本（依赖 python3 + 对应库，缺库会明确报错）",
     "读：{\"path\":\"/tmp/llama_agent/a.pdf\"}"
     "  ｜写纯文本 {\"op\":\"text\",\"path\":\"/tmp/llama_agent/a.txt\",\"content\":\"内容\"}"
@@ -506,11 +508,15 @@ static plugin_desc_t desc = {
     "  ｜写 Word {\"op\":\"docx\",\"path\":\"/tmp/llama_agent/a.docx\","
     "\"markdown\":\"# 标题\\n正文段落\\n- 要点\"}       ← 用 markdown 字段"
     "  ｜追加 Word {\"op\":\"docx_append\",\"path\":\"...docx\",\"markdown\":\"...\"}"
-    "  ｜写 PPT {\"op\":\"pptx\",\"path\":\"/tmp/llama_agent/a.pptx\","
+    "  ｜写 PPT {\"op\":\"pptx\",\"path\":\"/tmp/llama_agent/a.pptx\",\"style\":\"tutorial\","
     "\"markdown\":\"# 第一页\\n- 要点A\\n- 要点B\\n# 第二页\\n- 要点C\"}"
+    "     ← style：project 项目介绍（默认）/ tutorial 教程 / art 艺术 / report 业务报告；"
+    "也接受 slides 数组：[{\"title\":\"...\",\"bullets\":[...]}]、columns、stats、rows、"
+    "timeline、team、code、checklist、quote、gallery、kpis、chart、findings、period；"
+    "deco 可选 circle/rings/diag/dots/bars/tri/grid 指定背景母题"
     "  ｜写 PDF {\"op\":\"pdf\",\"path\":\"/tmp/llama_agent/a.pdf\",\"markdown\":\"# 标题\\n正文\"}",
     run,
-    "doc,docx,xlsx,pptx,pdf,read,write,文档,生成,导出"
+    "doc,docx,xlsx,pptx,pdf,read,write,文档,生成,导出,ppt,幻灯片,演示,报告,报表"
 };
 
 plugin_desc_t *plugin_entry(void) { return &desc; }

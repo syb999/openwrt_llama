@@ -1035,7 +1035,8 @@ static const route_t ROUTES[] = {
      * 才全列兜底"时它才进 prompt —— 问"这个 json 有哪些字段"基本选不到它。 */
     {"batch", "分批|大量|很多(页|章|节)|长文档|多章节|整套"},
     {"sysmon","监控|巡检|告警|阈值|采样"},
-    {"voice", "语音|朗读|念出来|读出来|配音|播报|TTS|tts|转语音|文字转语音"},
+    {"voice", "语音|朗读|念出来|读出来|配音|播报|TTS|tts|转语音|文字转语音|"
+              "会议记录|会议纪要|录音|转写|语音转文字|听写|速记|minutes|meeting"},
     {"image", "修复图片|图片修复|放大图片|图片放大|变清晰|模糊照片|老照片|清晰度|超分图片"},
     /* 抓包类：必须单独一项，否则这句话在 3B 眼里就是个知识问答
      * （实测直接答"你可以用 Wireshark"）。命中后只提供 netcap 一个插件，
@@ -1158,6 +1159,10 @@ static const char *op_to_plugin(const char *js, const char *op) {
         {"parse","curl"},        /* curl 插件的 op 名是 parse（吃 cURL 原文） */
         {"tts","voice"}, {"speak","voice"}, {"say","voice"}, {"voice","voice"},
         {"asr","voice"}, {"stt","voice"}, {"transcribe","voice"},   /* 语音转文字 */
+        /* 会议记录：不映射的话 op=minutes 会被交给模型猜，
+         * 任务文本里带 .mp3 就命中 music，最后莫名其妙跑成 MIDI。 */
+        {"minutes","voice"}, {"meeting","voice"}, {"minutes_status","voice"},
+        {"minutes_cancel","voice"}, {"minutes_doc","voice"},
         {"gen","browser"}, {"locator","browser"}, {"xpath","browser"}, /* 生成 Selenium 代码 */
         {"css","browser"}, {"selenium","browser"},
         {"fix","image"}, {"upscale","image"}, {"enhance","image"},  /* 图片修复/放大 */
@@ -1289,6 +1294,17 @@ static int route_plugins(const char *task, int *idx, int maxn) {
                      || strstr(task, "CSV") || strstr(task, "xlsx") || strstr(task, "xls")
                      || strstr(task, "Excel") || strstr(task, "excel");
             if (datat && !jsony) continue;
+        }
+        /* 会议录音/转写任务里常带 .mp3，music 的关键词里有 mp3|MP3，
+         * 不排掉的话 3B 会把它当音乐任务（用户实测被跑成 MIDI）。 */
+        if (!strcmp(ROUTES[i].plugin, "music")) {
+            int meet = strstr(task, "会议记录") || strstr(task, "会议纪要") || strstr(task, "录音")
+                    || strstr(task, "转写") || strstr(task, "语音转文字") || strstr(task, "听写")
+                    || strstr(task, "minutes");
+            int musicy = strstr(task, "作曲") || strstr(task, "编曲") || strstr(task, "MIDI")
+                      || strstr(task, "midi") || strstr(task, "五线谱") || strstr(task, "简谱")
+                      || strstr(task, "旋律") || strstr(task, "伴奏") || strstr(task, "bgm");
+            if (meet && !musicy) continue;
         }
 
         char keys[2048];
@@ -2768,8 +2784,64 @@ static int doc_pages(const char *t) {
     return 0;
 }
 
+static const char *doc_style(const char *t) {
+    if (!t) return "project";
+    if (strstr(t, "教程") || strstr(t, "教学") || strstr(t, "入门") || strstr(t, "指南")
+        || strstr(t, "上手") || strstr(t, "步骤") || strstr(t, "怎么") || strstr(t, "如何")
+        || strstr(t, "tutorial") || strstr(t, "Tutorial") || strstr(t, "howto"))
+        return "tutorial";
+    if (strstr(t, "业务报告") || strstr(t, "报告") || strstr(t, "财报") || strstr(t, "月报")
+        || strstr(t, "季报") || strstr(t, "年报") || strstr(t, "经营分析") || strstr(t, "分析报告"))
+        return "report";
+    if (strstr(t, "艺术") || strstr(t, "创意") || strstr(t, "设计感") || strstr(t, "海报")
+        || strstr(t, "文艺") || strstr(t, "视觉叙事"))
+        return "art";
+    return "project";
+}
+
+static void doc_topic(const char *task, char *out, size_t cap) {
+    const char *t = task;
+    const char *colon = NULL;
+    for (const char *p = task; *p; p++) {
+        if (!strncmp(p, "：", 3) || *p == ':') colon = p;
+    }
+    if (colon) {
+        const char *tail = colon + (colon[0] == ':' ? 1 : 3);
+        while (*tail == ' ' || *tail == '\t') tail++;
+        if (strlen(tail) >= 2) t = tail;
+    }
+    static const char *pre[] = {"帮我", "请", "做一份", "写一份", "制作一份",
+                                "生成一份", "做一个", "写一个", "生成", NULL};
+    int again = 1;
+    while (again) {
+        again = 0;
+        for (int i = 0; pre[i]; i++) {
+            size_t L = strlen(pre[i]);
+            if (!strncmp(t, pre[i], L)) {
+                t += L;
+                while (*t == ' ' || *t == '\t') t++;
+                again = 1;
+                break;
+            }
+        }
+    }
+    size_t n = strlen(t);
+    static const char *suf[] = {"的PPT", "的ppt", "PPT", "ppt", "演示文稿", "幻灯片", NULL};
+    for (int i = 0; suf[i]; i++) {
+        size_t L = strlen(suf[i]);
+        if (n >= L && !strcmp(t + n - L, suf[i])) { n -= L; break; }
+    }
+    while (n && (t[n - 1] == ' ' || t[n - 1] == '\t')) n--;
+    if (!n) { snprintf(out, cap, "%s", task); return; }
+    if (n >= cap) n = cap - 1;
+    memcpy(out, t, n);
+    out[n] = 0;
+    utf8_cut(out, cap < 160 ? cap - 1 : 156);
+}
+
 static char *gen_doc_md(const char *topic, int parts, int ppt, int per_part,
-                        int chars_each, const char *host, int port, const char *model) {
+                        int chars_each, const char *host, int port, const char *model,
+                        const char *style) {
     char *all = calloc(1, 40000);
     if (!all) return NULL;
     size_t used = 0;
@@ -2792,14 +2864,37 @@ static char *gen_doc_md(const char *topic, int parts, int ppt, int per_part,
         }
 
         /* 系统提示里不放引号：这段是直接拼进 JSON 字符串的，少一层转义少一个坑 */
-        const char *sysp = ppt
-            ? "你是文档撰写助手。只输出 Markdown：每页以一行「# 标题」开始，"
-              "标题写实质内容，绝对不要写「第1页」这种占位标题；"
-              "标题下面列 3 到 5 条「- 要点」，要点必须具体（术语、数字、步骤、配置项）。"
-              "第 1 页是封面，标题就是主题本身。"
-              "不要目录、不要解释、不要任何前后缀。"
-            : "你是文档撰写助手。只输出 Markdown 正文：用「## 小标题」分节，"
-              "小标题写实质内容，每节一个完整段落，不要目录、不要解释、不要标注字数。";
+        const char *sysp;
+        if (!ppt)
+            sysp = "你是文档撰写助手。只输出 Markdown 正文：用「## 小标题」分节，"
+                   "小标题写实质内容，每节一个完整段落，不要目录、不要解释、不要标注字数。";
+        else if (!strcmp(style, "tutorial"))
+            sysp = "你是教程作者。只输出 Markdown：每页以「# 标题」开始，标题写这一步要做什么，"
+                   "不要写「第1页」「封面」这种占位标题；每页列 2 到 4 条「- 要点」，"
+                   "要点必须是可执行的动作、命令或参数。"
+                   "第 1 页是封面，标题直接写主题；第 2 页标题写「你将学会」，列 3 到 4 条能力；"
+                   "最后一页标题写「检查表」，列 4 到 6 条验收项。"
+                   "命令用 ``` 代码块包住，一行一条。容易出错的点单独一页，标题以「注意：」开头。"
+                   "正文是写给读者照着操作设备的步骤，不是讲怎么做 PPT；"
+                   "不要出现「封面设计」「Logo」这类制作说明。不要解释、不要前后缀。";
+        else if (!strcmp(style, "art"))
+            sysp = "你是视觉叙事作者。只输出 Markdown：每页以「# 标题」开始，标题是一句有画面感的短句，"
+                   "不超过 20 字，不要写「第1页」；每页最多 2 条「- 要点」，每条不超过 20 字。"
+                   "第 1 页是封面，标题就是主题。不要解释、不要前后缀。";
+        else if (!strcmp(style, "report"))
+            sysp = "你是商业分析师。只输出 Markdown：每页以「# 标题」开始，标题写结论而不是分类名，"
+                   "不要写「第1页」；每页列 3 到 5 条「- 要点」，每条必须带数字（营收、增速、占比、周期）。"
+                   "第 1 页是封面，标题写报告名（带期间）；第 2 页标题写「摘要」，列 3 条结论；"
+                   "中间每页讲一个主题（指标、趋势、区域、渠道、问题）；最后一页标题写「下一步」，列 3 条行动。"
+                   "要数据页时：标题写「关键指标」，每行写成「指标名：数值（同比变化）」，"
+                   "例如「营业收入：1.84 亿（+18%）」；标题写「趋势」时，每行写成「季度：数值」，"
+                   "例如「Q1：160」「Q2：177」。不要解释、不要前后缀。";
+        else
+            sysp = "你是提案撰写助手。只输出 Markdown：每页以「# 标题」开始，"
+                   "标题写实质内容，绝对不要写「第1页」这种占位标题；"
+                   "标题下面列 3 到 5 条「- 要点」，要点必须具体（术语、数字、步骤、配置项）。"
+                   "第 1 页是封面，标题就是主题本身；第 2 页标题写「目录」，列 4 到 6 个章节名。"
+                   "不要解释、不要任何前后缀。";
 
         if (all[0])
             snprintf(body, BIG,
@@ -2885,9 +2980,16 @@ static int try_write_doc(const char *task, const char *host, int port, const cha
         if (parts > 12) parts = 12;
     }
 
-    printf("（文档生成：%s，%d 个%s）\n", ppt ? "PPT" : (pdf ? "PDF" : "Word"),
+    const char *style = ppt ? doc_style(task) : "";
+    char topic[600];
+    doc_topic(task, topic, sizeof(topic));
+    printf("（文档生成：%s%s，%d 个%s）\n", ppt ? "PPT" : (pdf ? "PDF" : "Word"),
+           (ppt && strcmp(style, "project"))
+               ? (strcmp(style, "tutorial") ? (strcmp(style, "report") ? "·艺术" : "·报告") : "·教程")
+               : "",
            parts, ppt ? "页面" : "小节");
-    char *md = gen_doc_md(task, parts, ppt, per_part, chars_each, host, port, model);
+    char *md = gen_doc_md(ppt ? topic : task, parts, ppt, per_part, chars_each,
+                          host, port, model, style);
     if (!md) { printf("（模型没给出内容，改走正常流程）\n"); return 0; }
 
     char outdir[256], outp[512];
@@ -2898,14 +3000,24 @@ static int try_write_doc(const char *task, const char *host, int port, const cha
              ppt ? "slides" : (pdf ? "doc" : "doc"), (long)time(NULL), ext);
 
     size_t mcap = strlen(md) * 2 + strlen(outp) * 2 + 512;
+    size_t tcap = strlen(topic) * 6 + 64;
     char *me = malloc(mcap);
-    char *call = malloc(mcap + 256);
-    if (!me || !call) { free(me); free(call); free(md); return 0; }
+    char *tesc = malloc(tcap);
+    char *call = malloc(mcap + tcap + 256);
+    if (!me || !tesc || !call) { free(me); free(tesc); free(call); free(md); return 0; }
     jesc(md, me, mcap);
+    jesc(topic, tesc, tcap);
     free(md);
-    snprintf(call, mcap + 256,
-        "{\"op\":\"%s\",\"path\":\"%s\",\"markdown\":\"%s\"}", ext, outp, me);
+    if (ppt && style[0])
+        snprintf(call, mcap + tcap + 256,
+            "{\"op\":\"%s\",\"path\":\"%s\",\"markdown\":\"%s\",\"style\":\"%s\",\"topic\":\"%s\"}",
+            ext, outp, me, style, tesc);
+    else
+        snprintf(call, mcap + tcap + 256,
+            "{\"op\":\"%s\",\"path\":\"%s\",\"markdown\":\"%s\",\"topic\":\"%s\"}",
+            ext, outp, me, tesc);
     free(me);
+    free(tesc);
 
     printf("【插件 doc 开始工作】\n");
     fflush(stdout);
@@ -3269,9 +3381,12 @@ int main(int argc, char **argv) {
          "用户：看看最近 20 行日志\n→ {\"tool\":\"owrt\",\"op\":\"logread\",\"lines\":20}\n"},
         {"net", "ping port resolve route arp stat link wifi trace hostname", ""},
         {"math", "calc solve system stat num（应用题给 task 让插件自己判题型）", ""},
-        {"doc", "docx xlsx pptx pdf text（Office/PDF 读写，必须有 path）",
+        {"doc", "docx xlsx pptx pdf text（必需 path；pptx 带 style=project/tutorial/art/report，"
+                "对应 项目介绍/教程/艺术/业务报告）",
          "用户：把这段内容导出成 docx\n→ {\"tool\":\"doc\",\"op\":\"docx\","
-         "\"path\":\"/tmp/llama_agent/gen/a.docx\",\"content\":\"...\"}\n"},
+         "\"path\":\"/tmp/llama_agent/gen/a.docx\",\"content\":\"...\"}\n"
+         "用户：写一份教程类的 PPT\n→ {\"tool\":\"doc\",\"op\":\"pptx\",\"style\":\"tutorial\","
+         "\"path\":\"/tmp/llama_agent/gen/a.pptx\",\"markdown\":\"# 页标题\\n- 要点\"}\n"},
         {"jq", "probe get query csv table keys（JSON）", ""},
         {"table", "sort（文本表格排序）", ""},
         {"browser", "probe autologin hunt drag captcha cookie shot", ""},
@@ -3284,7 +3399,7 @@ int main(int argc, char **argv) {
         {"netcap", "urls flows stats（抓包：DNS / TLS SNI / 明文 URL）",
          "用户：抓5秒流量，看看访问了什么\n→ {\"tool\":\"netcap\",\"op\":\"urls\",\"secs\":5}\n"},
         {"image", "fix whiten moire status（图片超分/去阴影/去摩尔纹）", ""},
-        {"voice", "tts asr probe models model_install model_status model_remove", ""},
+        {"voice", "tts asr probe models model_install model_status model_remove minutes minutes_status minutes_cancel（会议记录：录音→转写→纪要）", ""},
         {"sysmon", "snapshot（负载/内存/温度快照）", ""},
         {"batch", "split merge（大任务分片）", ""},
         {NULL, NULL, NULL}

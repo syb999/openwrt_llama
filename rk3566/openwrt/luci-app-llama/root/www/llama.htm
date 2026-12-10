@@ -525,6 +525,36 @@
   .vlmbtn{background:#2d6cdf;color:#fff;border:0;border-radius:5px;padding:4px 10px;cursor:pointer;font-size:12px}
   .vlmbtn:disabled{background:#3a4048;cursor:default}
   .vlmm{margin:4px 0 10px}
+  .vmeet{margin-top:14px;padding-top:12px;border-top:1px solid #2a2f37}
+  .vmeet-h{font-size:14px;color:#e6e9ef;font-weight:600;margin-bottom:2px}
+  .vmeet-d{font-size:12px;color:#8a939f;margin-bottom:8px;line-height:1.5}
+  .vmeet-b{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:6px}
+  .vbtn{background:#2d6cdf;color:#fff;border:0;border-radius:6px;padding:6px 14px;cursor:pointer;font-size:12.5px}
+  .vbtn.ghost{background:transparent;border:1px solid #3a4654;color:#c9d1db}
+  .vbtn.rec{background:#b3352f}
+  .vbtn:disabled{background:#3a4048;cursor:default}
+  .vmeet-pre{white-space:pre-wrap;font-size:12.5px;line-height:1.55;color:#cfd6e0;background:#161a20;
+             border:1px solid #262c35;border-radius:8px;padding:10px;max-height:260px;overflow:auto;margin:8px 0}
+  .vmeet-links{display:flex;gap:8px;flex-wrap:wrap}
+  .vmeet-links a{display:inline-block;padding:5px 12px;border-radius:7px;border:1px solid #2d6cdf;
+                 color:#8fb8ff;text-decoration:none;font-size:12.5px}
+  .asrm{border:1px solid #262d36;border-radius:9px;padding:9px 11px;margin:8px 0;background:#161a20}
+  .asrm-h{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:3px}
+  .asrm-h b{font-size:13.5px;color:#dfe5ec;font-weight:600}
+  .asrm-st{font-size:11.5px;padding:1px 7px;border-radius:9px;background:#24303f;color:#8fb8ff}
+  .asrm-st.on{background:#1d3a2a;color:#7ee2a8}
+  .asrm-sz{font-size:11.5px;color:#7c8794;margin-left:auto}
+  .asrm-d{font-size:12.5px;color:#93a0ad;line-height:1.55;margin:2px 0 7px}
+  .asrm-b{display:flex;gap:7px;flex-wrap:wrap}
+  .mstream{margin-top:10px;border-top:1px solid #2a2f37;padding-top:8px}
+  .mst-h{font-size:13px;color:#cfd6e0;font-weight:600;margin:4px 0}
+  .mst-stage{font-size:12px;color:#8a939f;margin-bottom:5px}
+  .mst-stage.err{color:#f85149}
+  .mst-pre{white-space:pre-wrap;font-size:12.5px;line-height:1.55;color:#cfd6e0;background:#161a20;
+           border:1px solid #262c35;border-radius:8px;padding:9px;max-height:220px;overflow:auto;margin:6px 0}
+  .mst-links{display:flex;gap:8px;flex-wrap:wrap;margin-top:4px}
+  .mst-links a{display:inline-block;padding:4px 10px;border-radius:7px;border:1px solid #2d6cdf;
+               color:#8fb8ff;text-decoration:none;font-size:12.5px}
   .set-box{max-width:640px}
   .stabbar{display:flex;gap:4px;margin:10px 0 12px;border-bottom:1px solid #2a2f37}
   .stab{background:transparent;border:0;color:#8a8f98;padding:7px 12px;cursor:pointer;font-size:13px;border-bottom:2px solid transparent}
@@ -588,7 +618,7 @@
     </div>
   </main>
 
-  <div class="hint">本地推理 · 纯 CPU<span id="ver"> · v3.1.139</span></div>
+  <div class="hint">本地推理 · 纯 CPU<span id="ver"> · v3.1.186</span></div>
 
   <div class="envpanel" id="envpanel">
     <h4>底层运行时</h4>
@@ -1360,9 +1390,19 @@
     else if (a.getAttribute('data-ocr')) txt = '{"op":"ocr","path":"' + p + '"}';
     else if (a.getAttribute('data-w')) txt = '{"op":"whiten","path":"' + p + '","strength":50}';
     else if (a.getAttribute('data-m')) txt = '{"op":"moire","path":"' + p + '","strength":' + (a.getAttribute('data-m') || 2) + '}';
+    else if (a.getAttribute('data-asr')) {
+      var lg = a.getAttribute('data-lang') || '';
+      var dn = a.getAttribute('data-dn') || '';
+      txt = '{"op":"asr","path":"' + p + '"' + (lg ? ',"lang":"' + lg + '"' : '')
+          + (dn ? ',"denoise":1' : '') + '}';
+    }
+    else if (a.getAttribute('data-min')) txt = '{"op":"minutes","path":"' + p + '"}';
     else txt = '{"op":"fix","path":"' + p + '","scale":' + sc + '}';
     if (window.sendTask) { window.sendTask(txt); return; }
     if (box) { box.value = txt; box.dispatchEvent(new Event('input')); }
+    /* 按钮点一下就应该执行，不能只把 JSON 填进输入框让用户再按 Enter。
+       chat 模式下不自动发（会把 JSON 当聊天内容），留给用户切换 Agent。 */
+    if (MODE === "agent") { try { send(); } catch (e) {} }
   });
 
   function addAudioPlayers(root){
@@ -1877,6 +1917,61 @@
      上传时服务端就用 doc 插件转成 .txt，页面只记住文本路径；
      发任务时把路径塞进任务里，agent 用 read 工具读。 */
   var UPLOADS = [];                      // 本会话已上传的文本文件
+  function imageFixCardHtml(j){
+    var p = esc(j.path || "");
+    return '<div class="fixcard">'
+      + '<div class="fixt">这张图还能处理</div>'
+      + '<div class="fixd">放大变清晰（NPU）、去阴影取白底（拍照的 A4 纸）、去摩尔纹（拍屏幕）、识别文字、乐谱转 MIDI</div>'
+      + '<div class="fixb">'
+      + '<a href="javascript:void 0" class="fixlink" data-p="' + p + '" data-s="4">🪄 修复 4 倍</a>'
+      + '<a href="javascript:void 0" class="fixlink ghost" data-p="' + p + '" data-s="2">2 倍（更平滑）</a>'
+      + '<a href="javascript:void 0" class="fixlink alt" data-w="1" data-p="' + p + '">☀ 去阴影 / 背景取白</a>'
+      + '<a href="javascript:void 0" class="fixlink ghost" data-ocr="1" data-p="' + p + '">🔍 识别文字</a>'
+      + '<a href="javascript:void 0" class="fixlink alt2" data-m="2" data-p="' + p + '">📺 去摩尔纹</a>'
+      + '<a href="javascript:void 0" class="fixlink alt" data-omr="1" data-p="' + p + '">🎼 五线谱转 MIDI</a>'
+      + '<a href="javascript:void 0" class="fixlink alt" data-jp="1" data-p="' + p + '">🎵 简谱转 MIDI</a>'
+      + '</div></div>';
+  }
+
+  function audioFixCardHtml(j){
+    var fbase = String(j.path || "").split("/").pop();
+    var pp = esc(j.path || "");
+    return '<div class="fixcard">'
+      + '<div class="fixt">这段录音还能处理</div>'
+      + '<div class="fixd">转成文字（自动 / 中文 / 降噪后识别），或整理成会议纪要 —— 长录音走后台 25 秒分段，气泡里边转边出字</div>'
+      + '<audio controls preload="none" src="/cgi-bin/agent?file=' + encodeURIComponent(fbase)
+      + '" style="width:100%;max-width:420px;margin:6px 0"></audio>'
+      + '<div class="fixb">'
+      + '<a href="javascript:void 0" class="fixlink" data-asr="1" data-p="' + pp + '">📝 转成文字</a>'
+      + '<a href="javascript:void 0" class="fixlink ghost" data-asr="1" data-lang="zh" data-p="' + pp + '">中文优先</a>'
+      + '<a href="javascript:void 0" class="fixlink alt2" data-asr="1" data-dn="1" data-p="' + pp + '">🔇 降噪后识别</a>'
+      + '<a href="javascript:void 0" class="fixlink alt" data-min="1" data-p="' + pp + '">📋 会议纪要</a>'
+      + '</div></div>';
+  }
+
+  /* 大音频分片上传：2 小时 mp3 有几十 MB，base64 会超服务端 24MB 上限。
+     页面把文件切成 4MB，POST 原始字节，服务端按 offset 写入同一个文件。
+     回调：onProg(纯文本) / onDone(path,total,secs) / onErr(msg) */
+  function uploadAudioChunked(f, onProg, onDone, onErr){
+    var CH = 4 * 1024 * 1024, total = f.size, off = 0, t0 = Date.now();
+    function step(){
+      var blob = f.slice(off, Math.min(off + CH, total));
+      onProg('上传中 ' + Math.floor(off * 100 / total) + '%（'
+        + (off / 1048576).toFixed(1) + ' / ' + (total / 1048576).toFixed(1) + ' MB）');
+      fetch("/cgi-bin/agent?upload=1&raw=1&name=" + encodeURIComponent(f.name) + "&offset=" + off,
+            {method:"POST", body: blob})
+        .then(function(r){ return r.json(); })
+        .then(function(j){
+          if (!j || !j.ok) throw new Error((j && j.error) || "分片上传失败");
+          off += blob.size;
+          if (off < total) { step(); return; }
+          onDone(j.path, total, ((Date.now() - t0) / 1000).toFixed(1));
+        })
+        .catch(function(e){ onErr(e.message || String(e)); });
+    }
+    step();
+  }
+
   var fileInput = document.getElementById("fileinput");
   /* 设置按钮：输入框旁边常驻的齿轮，比藏在右上角的铅笔和聊天里的 AI 头像
    * 都好找。用户反馈 AI 头像点不动，这里给一个绝对明确的入口。 */
@@ -1890,7 +1985,33 @@
     var f = fileInput.files && fileInput.files[0];
     fileInput.value = "";
     if (!f) return;
-    if (f.size > 17 * 1024 * 1024){ toast("文件太大（上限 17MB，base64 后约 23MB，服务端上限 24MB）"); return; }
+    var isAudio = /\.(mp3|m4a|wav|ogg|aac|flac|webm|mp4)$/i.test(f.name);
+    if (f.size > 17 * 1024 * 1024 && !isAudio){
+      toast("文件太大（非音频上限 17MB；音频走分片上传，没有这个限制）"); return;
+    }
+    if (isAudio && f.size > 6 * 1024 * 1024){
+      var upId0 = "upmsg_" + Date.now();
+      addMsg("bot", '<div class="awarn" id="' + upId0 + '">准备上传 <b>' + esc(f.name) + '</b> …</div>');
+      scrollDown(true);
+      var node0 = document.getElementById(upId0);
+      var upd0 = function(html){
+        if (node0 && node0.parentNode) node0.innerHTML = html; else addMsg("bot", html);
+        scrollDown(true);
+      };
+      uploadAudioChunked(f,
+        function(txt){ upd0('<div class="awarn">' + esc(txt) + '</div>'); },
+        function(path, total, secs){
+          upd0('<div class="awarn">已上传 <b>' + esc(f.name) + '</b>（音频，'
+            + (total / 1048576).toFixed(1) + ' MB，用时 ' + secs + 's）</div>'
+            + audioFixCardHtml({path: path}));
+          toast("");
+        },
+        function(msg){
+          upd0('<div class="awarn" style="border-color:#a13b3b">上传失败：' + esc(msg)
+            + '<br><span style="color:#7c8794">大文件分片上传中断，可以重试</span></div>');
+        });
+      return;
+    }
     var fr = new FileReader();
     fr.onload = function(){
       var b64 = String(fr.result).split(",")[1] || "";
@@ -1914,7 +2035,8 @@
         else addMsg("bot", html);
         scrollDown(true);
       }
-      fetch("/cgi-bin/agent?upload=1" + (/\.(jpg|jpeg|png|bmp|webp)$/i.test(f.name) ? "&noocr=1" : ""), {
+      fetch("/cgi-bin/agent?upload=1" + (isAudio ? "&noasr=1"
+             : (/\.(jpg|jpeg|png|bmp|webp)$/i.test(f.name) ? "&noocr=1" : "")), {
         method: "POST",
         headers: {"Content-Type": "application/json"},
         /* 超时控制：没有它的话，连接半开（服务端不响应/被掐）会一直停在"解析中" */
@@ -1928,31 +2050,23 @@
           });
       }).then(function(j){
           if (!j.ok) throw new Error(j.error || "上传失败");
-          UPLOADS.push({name: j.name, file: j.file, chars: j.chars, info: j.info});
+          if (j.chars > 0) UPLOADS.push({name: j.name, file: j.file, chars: j.chars, info: j.info});
           /* 标明这次是谁解析的：builtin=内置文本，plugin=doc 插件 */
           var how = j.builtin ? "内置文本"
-                  : (j.plugin ? (j.plugin + " 插件解析") : "");
+                  : ((j.plugin && j.plugin !== "none") ? (j.plugin + " 插件解析") : "");
           var kindTxt = j.kind ? (" · " + j.kind) : "";
           var secs = ((Date.now() - t0) / 1000).toFixed(1);
+          var fbase = String(j.path || "").split("/").pop();
           upDone('<div class="awarn">已上传 <b>' + esc(j.name) + '</b>（'
-            + esc(j.kind === "image" ? "图片·OCR" : (j.kind === "audio" ? "音频·转写" : (kindTxt ? kindTxt.slice(3) : "文件")))
-            + '，' + (j.chars > 0 ? (j.chars + ' 字') : '未识别文字') + '，用时 ' + secs + 's）'
+            + esc(j.kind === "image" ? "图片" : (j.kind === "audio" ? "音频" : "文件"))
+            + '，' + (j.chars > 0 ? (j.chars + ' 字') : (j.kind === "audio" ? "未转写" : "未识别文字"))
+            + '，用时 ' + secs + 's）'
             + (how ? '<br><span style="color:#7c8794;font-size:calc(12.5px * var(--fs))">解析方式：'
                      + esc(how) + '</span>' : '')
             + (j.kind === "image"
-                ? '<div class="fixcard">'
-                  + '<div class="fixt">这张图还能处理</div>'
-                  + '<div class="fixd">放大变清晰（NPU）、去阴影取白底（拍照的 A4 纸）、去摩尔纹（拍屏幕）、识别文字、乐谱转 MIDI</div>'
-                  + '<div class="fixb">'
-                  + '<a href="javascript:void 0" class="fixlink" data-p="' + esc(j.path || "") + '" data-s="4">🪄 修复 4 倍</a>'
-                  + '<a href="javascript:void 0" class="fixlink ghost" data-p="' + esc(j.path || "") + '" data-s="2">2 倍（更平滑）</a>'
-                  + '<a href="javascript:void 0" class="fixlink alt" data-w="1" data-p="' + esc(j.path || "") + '">☀ 去阴影 / 背景取白</a>'
-                  + '<a href="javascript:void 0" class="fixlink ghost" data-ocr="1" data-p="' + esc(j.path || "") + '">🔍 识别文字</a>'
-                  + '<a href="javascript:void 0" class="fixlink alt2" data-m="2" data-p="' + esc(j.path || "") + '">📺 去摩尔纹</a>'
-                  + '<a href="javascript:void 0" class="fixlink alt" data-omr="1" data-p="' + esc(j.path || "") + '">🎼 五线谱转 MIDI</a>'
-                  + '<a href="javascript:void 0" class="fixlink alt" data-jp="1" data-p="' + esc(j.path || "") + '">🎵 简谱转 MIDI</a>'
-                  + '</div></div>'
-                : '<br>现在已经转成纯文本，可以直接让我总结 / 翻译 / 就内容提问。')
+                ? imageFixCardHtml(j)
+                : (j.kind === "audio" ? audioFixCardHtml(j)
+                  : '<br>现在已经转成纯文本，可以直接让我总结 / 翻译 / 就内容提问。'))
             + '</div>');
           toast("");
       }).catch(function(e){
@@ -2378,6 +2492,8 @@
           history.push({role: "user", content: "（Agent 任务）" + (task || "")});
           history.push({role: "assistant",
                         content: fin ? fin[1].trim() : "（已执行，详见步骤卡片）"});
+          /* 会议记录是后台任务：agent 返回后接着把转写增量贴进气泡 */
+          try { followMinutes(bubble, outText); } catch (e) {}
           setBusy(false);
           return;
         }
@@ -2594,16 +2710,16 @@
       what: "用真实浏览器（chrome + selenium）打开网站，在登录态下操作页面，并把页面自己发出的请求头抓下来。很多站点的签名（X-Sign / X-Token）是 JS 现算的，逆向极难，让浏览器跑一遍再抄走是最省事的路子。跑完自动生成一份能独立运行的 Python 复现脚本。",
       ops: [
         {n: "gen", d: "把「检查元素」复制的标签变成 Selenium 定位+操作代码：CSS / XPath / JS 三套，按元素类型自动给 type、click、select、hover、滚动、取文本。不启浏览器、不走模型，1 秒出结果。", c: JC({op: "gen", html: '<input type="text" name="wd" class="search-input">', action: "type"})},
-        {n: "probe", d: "只看不动：把页面探一遍，给每个输入框/按钮的 CSS、XPath、能不能点到（hit）、是否靠 JS 绑定（jsOnly）、在哪个 iframe。另给 tabs（扫码/密码这类切换入口）、qr（二维码出来没有、是不是 http iframe）、net_fail（哪个外链没加载）、text_hits（页面上跟登录有关的文字）、alerts（弹过的 alert）。默认停在扫码登录的页面会自动点「密码登录」切过去再探。", c: JC({op: "probe", url: "https://192.168.1.8/newportal/login_gb.jsp", wait: 8})},
-        {n: "autologin", d: "自动找账号框和密码框 → 填 → 点登录 → 返回 cookie、四项登录判据，以及页面自己发出的请求（含 X-Sign/X-Token 这类 JS 现算的头，附可直接用的 curl）。扫码/短信默认页会自动点密码方式切过去；密码错立即停止不重试。内网自签 HTTPS 证书自动忽略。", c: JC({op: "autologin", url: "https://192.168.1.8/newportal/login_gb.jsp", user: "13800000000", pass: "你的密码"})},
-        {n: "login", d: "按 steps 一步步来：切 tab / 填表 / 点按钮 / 等页面 / 继续点菜单。登录后想进某个页面（比如点「操作台」）就把它排成一步 click。结果返回 final_url、frame_url（内容在 frame 里时的真实地址）、title、page_text、截图和登录态 cookie；点开会新开窗口（含延迟 1~2 秒才 pop 出来的）会自动切过去继续下一步，页面慢会自动等到渲染完（可用 wait_ready / wait_for 调）；菜单在 frameset/iframe 里也能点。steps 里 new_window=true 表示那一步换了页面。", c: JC({op: "login", url: "https://192.168.1.8/newportal/login_gb.jsp", steps: [{act: "click", text: "密码登录"}, {act: "fill", field: "手机号", value: "13800000000"}, {act: "fill", field: "密码", value: "你的密码"}, {act: "click", text: "登录"}, {act: "wait", sec: 3}, {act: "click", text: "操作台"}, {act: "wait", sec: 2}]})},
-        {n: "hunt", d: "登录后按 flow 逐级点菜单走到目标页，抄下它发出的请求头 + body，并生成可直接用的 curl（带 User-Agent）。是拿签名参数（X-Sign / X-Token）的正式用法；目标页是后端渲染、没有 XHR 时返回 final_url + page_text 并说明。", c: JC({op: "hunt", url: "https://192.168.1.8/newportal/login_gb.jsp", user: "13800000000", pass: "你的密码", flow: [{act: "login", note: "登录"}, {act: "click", text: "操作台", note: "进操作台", sec: 2}, {act: "capture", note: "目标页"}]})},
+        {n: "probe", d: "只看不动：把页面探一遍，给每个输入框/按钮的 CSS、XPath、能不能点到（hit）、是否靠 JS 绑定（jsOnly）、在哪个 iframe。另给 tabs（扫码/密码这类切换入口）、qr（二维码出来没有、是不是 http iframe）、net_fail（哪个外链没加载）、text_hits（页面上跟登录有关的文字）、alerts（弹过的 alert）。默认停在扫码登录的页面会自动点「密码登录」切过去再探。", c: JC({op: "probe", url: "https://192.168.1.8/login.htm", wait: 8})},
+        {n: "autologin", d: "自动找账号框和密码框 → 填 → 点登录 → 返回 cookie、四项登录判据，以及页面自己发出的请求（含 X-Sign/X-Token 这类 JS 现算的头，附可直接用的 curl）。扫码/短信默认页会自动点密码方式切过去；密码错立即停止不重试。自签 HTTPS 证书自动忽略。", c: JC({op: "autologin", url: "https://192.168.1.8/login.htm", user: "13000000000", pass: "你的密码"})},
+        {n: "login", d: "按 steps 一步步来：切 tab / 填表 / 点按钮 / 等页面 / 继续点菜单。登录后想进某个页面（比如点「操作台」）就把它排成一步 click。结果返回 final_url、frame_url（内容在 frame 里时的真实地址）、title、page_text、截图和登录态 cookie；点开会新开窗口（含延迟 1~2 秒才 pop 出来的）会自动切过去继续下一步，页面慢会自动等到渲染完（可用 wait_ready / wait_for 调）；菜单在 frameset/iframe 里也能点。steps 里 new_window=true 表示那一步换了页面。", c: JC({op: "login", url: "https://192.168.1.8/login.htm", steps: [{act: "click", text: "密码登录"}, {act: "fill", field: "手机号", value: "13000000000"}, {act: "fill", field: "密码", value: "你的密码"}, {act: "click", text: "登录"}, {act: "wait", sec: 5}, {act: "click", text: "操作台"}, {act: "wait", sec: 8}]})},
+        {n: "hunt", d: "登录后按 flow 逐级点菜单走到目标页，抄下它发出的请求头 + body，并生成可直接用的 curl（带 User-Agent）。是拿签名参数（X-Sign / X-Token）的正式用法；目标页是后端渲染、没有 XHR 时返回 final_url + page_text 并说明。", c: JC({op: "hunt", url: "https://192.168.1.8/login.htm", user: "13800000000", pass: "你的密码", flow: [{act: "login", note: "登录"}, {act: "click", text: "操作台", note: "进操作台", sec: 2}, {act: "capture", note: "目标页"}]})},
         {n: "captcha", d: "只识别页面上那张图片验证码，不登录。认不出会把图存下来给你看。", c: JC({op: "captcha", url: "https://x.com/login"})},
         {n: "drag", d: "拖拽 / 拼图滑块验证码。auto=true 从背景图自动识别缺口；也可以 distance 直接给要拖多少像素。", c: JC({op: "drag", url: "https://x.com/login", auto: true})},
         {n: "cookie", d: "导出当前登录态的 cookie 和 localStorage，拿去给 curl 插件复用。", c: JC({op: "cookie", url: "https://x.com/home"})},
         {n: "shot", d: "给页面截个图，存到 /tmp/llama_agent/shots/。", c: JC({op: "shot", url: "https://x.com/login"})}
       ],
-      note: "命令都是缩进好的多行 JSON，点「复制」整段黏进聊天框发出去就行。账号或密码错会立即停止、不再重试（防锁号/锁 IP），只有验证码认错才换一张。reCAPTCHA / hCaptcha 过不去。内网自签证书已自动忽略；https 页面里嵌 http 的扫码框会被浏览器按 mixed content 拦掉（密码登录不受影响）。结果里带 ver 字段（如 2026-12-03.d click），可据此确认跑的是哪个版本。生成的复现脚本和 curl 都带真实 Chrome UA + 反自动化特征（navigator.webdriver 已抹掉）。"
+      note: "命令都是缩进好的多行 JSON，点「复制」整段黏进聊天框发出去就行。账号或密码错会立即停止、不再重试（防锁号/锁 IP），只有验证码认错才换一张。reCAPTCHA / hCaptcha 过不去。自签证书已自动忽略；https 页面里嵌 http 的扫码框会被浏览器按 mixed content 拦掉（密码登录不受影响）。结果里带 ver 字段（如 2026-12-03.d click），可据此确认跑的是哪个版本。生成的复现脚本和 curl 都带真实 Chrome UA + 反自动化特征（navigator.webdriver 已抹掉）。"
     },
 
     curl: {
@@ -2631,14 +2747,22 @@
     },
 
     doc: {
-      what: "文档读写。读：PDF / Word / Excel / PPT / 纯文本 → 纯文本；写：生成或修改 docx / xlsx / pptx / pdf。",
+      what: "文档读写。读：PDF / Word / Excel / PPT / 纯文本 → 纯文本；写：生成或修改 docx / xlsx / pptx / pdf。PPT 有四种风格：项目介绍 / 教程 / 艺术 / 业务报告，背景母题 7 种可轮换或指定。",
       ops: [
         {n: "read", d: "读文档内容。PDF 走 pypdf，Office 走对应库，输出纯文本。",
          c: '{"op":"read","path":"/tmp/报告.pdf"}'},
         {n: "write", d: "生成文档，按文件扩展名自动选格式（.docx / .xlsx / .pptx / .pdf / .md）。",
-         c: '{"op":"write","path":"/tmp/报告.docx","content":"# 标题\\n正文内容"}'}
+         c: '{"op":"write","path":"/tmp/报告.docx","content":"# 标题\\n正文内容"}'},
+        {n: "项目介绍 PPT", d: "商务提案风格：封面、目录、痛点、方案双栏、指标、对比表、里程碑、团队、收尾。",
+         c: '{"op":"pptx","path":"/tmp/方案.pptx","style":"project","slides":[{"title":"项目名","subtitle":"一句话价值"},{"title":"目录","bullets":["背景","方案","数据"]}]}'},
+        {n: "教程 PPT", d: "分步教学风格：学习目标、步骤清单、深色代码卡、注意页、检查表、练习。",
+         c: '{"op":"pptx","path":"/tmp/教程.pptx","style":"tutorial","slides":[{"title":"30 分钟跑通","subtitle":"以 RK3566 为例"},{"title":"你将学会","bullets":["编译并部署","托管服务"]},{"title":"第一步：确认环境","code":"$ uname -m\\n$ free -m"}]}'},
+        {n: "艺术 PPT", d: "大字海报风格：整屏大字、引文、拼贴、斜切色块，适合表达概念和情绪。",
+         c: '{"op":"pptx","path":"/tmp/海报.pptx","style":"art","slides":[{"title":"光在边缘处熄灭","subtitle":"一组观察"},{"title":"每一台离线的机器，都是一座小岛。","statement":"每一台离线的机器，都是一座小岛。"}]}'},
+        {n: "业务报告 PPT", d: "数据汇报风格：封面、摘要、KPI、原生柱状/折线/饼图、明细表、三栏发现、下一步。",
+         c: '{"op":"pptx","path":"/tmp/季报.pptx","style":"report","deco":"grid","slides":[{"title":"2026 Q3 经营报告","period":"2026 年 7-9 月"},{"title":"摘要","bullets":["营收 1.84 亿，同比 +18%"],"conclusion":"先稳毛利，再谈规模。"},{"title":"关键指标","kpis":[{"value":"1.84 亿","label":"营收","delta":"+18%"},{"value":"31.2%","label":"毛利率","delta":"-2.4pct"}]},{"title":"收入趋势","chart":{"type":"bar","categories":["Q1","Q2","Q3"],"series":[{"name":"营收","values":[160,177,184]}]},"insight":"连续三个季度增长"},{"title":"下一步","bullets":["锁定 Q4 长协价","直销扩编 20%"]}]}'}
       ],
-      note: "读 PDF 只出文本，不保留排版；扫描件没有文字层，读出来是空的。写 xlsx 时用 | 分隔的表格文本会更省事。"
+      note: "style 不传默认 project（项目介绍）；也接受 markdown 字段（每页 # 标题 + - 要点，代码用 ``` 包住）。表格用 rows、指标用 stats/kpis、图表用 chart、里程碑用 timeline、团队用 team、报告结论用 findings/conclusion。背景母题可传 deco=circle/rings/diag/dots/bars/tri/grid 强制指定。"
     },
 
     batch: {
@@ -2870,10 +2994,17 @@
         {n: "asr", d: "语音转文字（中/英/日/韩/粤），结果落 .txt",
          c: '{"op":"asr","path":"/tmp/录音.mp3"}'},
         {n: "models", d: "列出三套 TTS 模型（+ 自定义那份）是否已装、各占多少 MB", c: '{"op":"models"}'},
-        {n: "model_install", d: "一键下载安装：name=zh-en（中英双语）/ kokoro（男声，约 206MB）；后台下载 + 解包 + 收尾，装完即生效", c: '{"op":"model_install","name":"kokoro"}'},
-        {n: "model_install（自定义 URL）", d: "装 GitHub 上任意 tar 包（tar.bz2 / tar.gz / tar.xz），落到 /opt/tts-rk3566/custom。文件布局要和内置模型一致才用得上", c: '{"op":"model_install","name":"custom","url":"https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-melo-tts-zh_en.tar.bz2"}'},
-        {n: "model_status", d: "看下载进度（装好了没、多大）", c: '{"op":"model_status","name":"kokoro"}'},
-        {n: "model_remove", d: "卸载可选模型回收空间（matcha 内置，不许删）", c: '{"op":"model_remove","name":"kokoro"}'}
+        {n: "model_install", d: "一键下载安装：name=zh-en（中英双语，约 160MB）/ kokoro（男声，约 140MB）；GitHub 慢会自动换加速源，下载后直接解包到 /opt 并收尾，装完即生效", c: '{"op":"model_install","name":"zh-en"}'},
+        {n: "model_install（自定义 URL）", d: "装 GitHub 上任意 tar 包（tar.bz2 / tar.gz / tar.xz），落到 /opt/tts-rk3566/custom。文件布局要和内置模型一致才用得上；网络慢可以先把包传到 /tmp，再传 url=file:///tmp/包名", c: '{"op":"model_install","name":"custom","url":"https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-melo-tts-zh_en.tar.bz2"}'},
+        {n: "model_status", d: "看进度：下载中给已下 MB，解包/收尾给阶段；失败会直接给原因（不用再猜是不是卡住）", c: '{"op":"model_status","name":"kokoro"}'},
+        {n: "model_remove", d: "卸载可选模型回收空间（matcha 内置，不许删）", c: '{"op":"model_remove","name":"kokoro"}'},
+        {n: "minutes 会议记录", d: "手机录的会议音频（已上传到 /tmp/llama_agent/uploads）→ 后台按 25 秒分段转写，再调本地大模型整理成议题/结论/待办，产出 .md + .docx", c: '{"op":"minutes","path":"/tmp/llama_agent/uploads/meeting.m4a"}'},
+        {n: "minutes_status 进度", d: "看转写/纪要进度和预览；页面每 5 秒轮询一次，失败会带原因", c: '{"op":"minutes_status"}'},
+        {n: "minutes_cancel 结束", d: "结束正在跑的会议记录任务（长录音转写占 CPU，可以随时停）", c: '{"op":"minutes_cancel"}'},
+        {n: "asr_models 识别模型列表", d: "列可选语音识别模型：sense-voice（内置，中英日韩粤，228MB）、paraformer-zh（中文更准，227MB）、paraformer-zh-small（轻量快，82MB），含安装状态和当前使用项", c: '{"op":"asr_models"}'},
+        {n: "asr_model_install 下载模型", d: "按需下载识别模型（模型很大，不下不占空间）；name=paraformer-zh 或 paraformer-zh-small。下载走 hf-mirror，失败自动换 huggingface", c: '{"op":"asr_model_install","name":"paraformer-zh-small"}'},
+        {n: "asr_model_use 切换模型", d: "把已安装的模型设为当前识别模型，立即对 asr / 会议记录所有入口生效，不用重启", c: '{"op":"asr_model_use","name":"paraformer-zh"}'},
+        {n: "asr_model_remove 卸载模型", d: "删除已下载的模型回收空间；内置 sense-voice 和当前正在用的模型不能删", c: '{"op":"asr_model_remove","name":"paraformer-zh-small"}'}
       ],
       sample: '用男声念：今天气温30℃，湿度45%',
       note: "自然语言直接可用：「念：…」中文女声、「用男声念：…」男声、「念：我在用 GPU 训练模型」自动切双语；"
@@ -2892,6 +3023,287 @@
     return fetch('/cgi-bin/agent?plug=voice&req=' + encodeURIComponent(b64))
       .then(function(r){ return r.json(); });
   }
+  /* ===== 识别模型：可选下载 / 切换 / 卸载（模型很大，按需装） ===== */
+  function renderAsrModels(rootId){
+    var box = document.getElementById(rootId || 'vasr');
+    if (!box) return;
+    plugCall({op:'asr_models'}).then(function(d){
+      if (!d || !d.models){ box.innerHTML = '<div class="dim">读取失败</div>'; return; }
+      var h = '';
+      d.models.forEach(function(m){
+        var st = m.active ? '<span class="asrm-st on">当前使用</span>'
+                 : (m.installed ? '<span class="asrm-st">已安装</span>'
+                                : '<span class="asrm-st">未安装</span>');
+        h += '<div class="asrm">'
+          +  '<div class="asrm-h"><b>' + esc(m.title) + '</b>' + st
+          +  '<span class="asrm-sz">' + (m.installed ? (m.have_mb + ' MB') : (m.mb + ' MB')) + '</span></div>'
+          +  '<div class="asrm-d">' + esc(m.desc) + '</div>'
+          +  '<div class="asrm-b">';
+        if (!m.installed && !m.builtin)
+          h += '<button type="button" class="vlmbtn" data-ai="' + esc(m.name) + '">下载安装</button>';
+        else if (m.installed && !m.active)
+          h += '<button type="button" class="vlmbtn" data-au="' + esc(m.name) + '">选为当前</button>';
+        if (m.installed && !m.builtin && !m.active)
+          h += '<button type="button" class="vlmbtn vlmrm" data-ax="' + esc(m.name) + '">卸载</button>';
+        if (m.builtin) h += '<span class="dim">随包安装，不能卸载</span>';
+        h += '</div></div>';
+      });
+      box.innerHTML = h;
+      Array.prototype.forEach.call(box.querySelectorAll('button[data-ai]'), function(b){
+        b.onclick = function(){ asrInstall(b.getAttribute('data-ai'), b); };
+      });
+      Array.prototype.forEach.call(box.querySelectorAll('button[data-au]'), function(b){
+        b.onclick = function(){
+          plugCall({op:'asr_model_use', name: b.getAttribute('data-au')}).then(function(j){
+            if (j && j.error) { toast(j.error, 4000); return; }
+            toast('已切换识别模型');
+            renderAsrModels(rootId);
+          });
+        };
+      });
+      Array.prototype.forEach.call(box.querySelectorAll('button[data-ax]'), function(b){
+        b.onclick = function(){
+          if (!confirm('删除这个识别模型？下载的文件会一起删掉')) return;
+          plugCall({op:'asr_model_remove', name: b.getAttribute('data-ax')}).then(function(j){
+            if (j && j.error) toast(j.error, 4000);
+            renderAsrModels(rootId);
+          });
+        };
+      });
+    });
+  }
+  function asrInstall(name, btn){
+    btn.disabled = true; btn.textContent = '启动…';
+    plugCall({op:'asr_model_install', name: name}).then(function(j){
+      if (j && j.error) { btn.textContent = '重试'; btn.disabled = false; toast(j.error, 5000); return; }
+      (function tick(){
+        plugCall({op:'asr_model_status', name: name}).then(function(s){
+          if (!s || !s.ok) { setTimeout(tick, 2000); return; }
+          if (s.running) { btn.textContent = '下载中 ' + s.have_mb + '/' + s.mb + ' MB'; setTimeout(tick, 2000); return; }
+          if (s.installed) { toast('安装完成，点「选为当前」生效'); renderAsrModels(); return; }
+          btn.textContent = '重试'; btn.disabled = false;
+          toast(s.state || '安装失败（看模型目录 install.log）', 6000);
+        });
+      })();
+    });
+  }
+
+  /* ===== 会议记录：录音/上传 → 25 秒分段转写 → 本地大模型整理纪要 ===== */
+  var MEET_POLL = null, MEET_REC = null, MEET_REC_T = null;
+  function meetMsg(s, dim){
+    var m = document.getElementById('vmeetMsg');
+    if (m) { m.textContent = s || ''; m.className = 'vlmmsg' + (dim === false ? '' : ' dim'); }
+  }
+  function meetPad(n){ return (n < 10 ? '0' : '') + n; }
+  function meetFmt(s){ s = s | 0; return Math.floor(s / 60) + ':' + meetPad(s % 60); }
+  function renderMeetingCard(){
+    var box = document.getElementById('vmeet');
+    if (!box || box.getAttribute('data-ready') === '1') return;
+    box.setAttribute('data-ready', '1');
+    box.innerHTML =
+      '<div class="vmeet-h">会议记录</div>' +
+      '<div class="vmeet-d">把手机在会议室录的音频传上来（m4a / mp3 / wav / webm，单个 ≤17MB，约 2 小时）。' +
+        '系统按 25 秒分段转成文字，再让本地大模型整理成议题、结论和待办。' +
+        '<br><span style="color:#6f7884">手机浏览器只有 https 或 localhost 才给麦克风；用 http 打开时请用手机自带录音机录好，再点“选择录音文件”。</span></div>' +
+      '<div class="vmeet-b">' +
+        '<button type="button" class="vbtn" id="vmeetPick">选择录音文件</button>' +
+        '<button type="button" class="vbtn ghost" id="vmeetRec">● 直接录音</button>' +
+        '<button type="button" class="vbtn ghost" id="vmeetCancel" style="display:none">结束任务</button>' +
+      '</div>' +
+      '<input type="file" id="vmeetFile" accept="audio/*,.m4a,.mp3,.wav,.ogg,.webm,.aac,.flac" style="display:none">' +
+      '<div id="vmeetMsg" class="vlmmsg dim"></div>' +
+      '<div id="vmeetOut"></div>';
+    var file = box.querySelector('#vmeetFile');
+    box.querySelector('#vmeetPick').onclick = function(){ file.click(); };
+    file.onchange = function(){ var f = file.files && file.files[0]; file.value = ''; if (f) uploadMeeting(f); };
+    box.querySelector('#vmeetRec').onclick = toggleMeetRec;
+    box.querySelector('#vmeetCancel').onclick = function(){
+      plugCall({op:'minutes_cancel'}).then(function(){ meetMsg('已请求结束任务…'); });
+    };
+    /* 进来时如果后台已经在跑，直接接上进度 */
+    plugCall({op:'minutes_status'}).then(function(st){
+      if (!st || !st.job) return;
+      if (st.running) pollMinutes(false);
+      else if (st.stage === 'done' && st.md) { meetMsg('上次的会议纪要：'); doneUI(st); }
+    });
+  }
+  function toggleMeetRec(){
+    var btn = document.getElementById('vmeetRec');
+    if (MEET_REC && MEET_REC.state !== 'inactive') { try { MEET_REC.stop(); } catch(e){} return; }
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || !window.MediaRecorder) {
+      meetMsg('这个环境不支持网页录音（http 页面拿不到麦克风）。用手机录音机录好，再点“选择录音文件”。', false);
+      return;
+    }
+    navigator.mediaDevices.getUserMedia({audio:{channelCount:1, echoCancellation:true, noiseSuppression:true}})
+    .then(function(stream){
+      var mime = '';
+      try { if (MediaRecorder.isTypeSupported('audio/webm;codecs=opus')) mime = 'audio/webm;codecs=opus'; } catch(e){}
+      var opt = {audioBitsPerSecond: 16000};
+      if (mime) opt.mimeType = mime;
+      MEET_REC = new MediaRecorder(stream, opt);
+      var chunks = [];
+      MEET_REC.ondataavailable = function(e){ if (e.data && e.data.size) chunks.push(e.data); };
+      MEET_REC.onstop = function(){
+        try { stream.getTracks().forEach(function(t){ t.stop(); }); } catch(e){}
+        clearInterval(MEET_REC_T);
+        btn.textContent = '● 直接录音'; btn.classList.remove('rec');
+        var blob = new Blob(chunks, {type: (MEET_REC && MEET_REC.mimeType) || 'audio/webm'});
+        if (blob.size < 2000) { meetMsg('录音太短，没上传', false); return; }
+        uploadMeeting(new File([blob], 'meeting_' + Date.now() + '.webm', {type: blob.type}));
+      };
+      MEET_REC.start(1000);
+      var t0 = Date.now();
+      btn.textContent = '■ 停止录音 0:00'; btn.classList.add('rec');
+      MEET_REC_T = setInterval(function(){
+        btn.textContent = '■ 停止录音 ' + meetFmt((Date.now() - t0) / 1000);
+      }, 1000);
+      meetMsg('录音中…（再点一次停止，自动开始转写）');
+    }).catch(function(e){
+      meetMsg('拿不到麦克风：' + ((e && e.message) || e) + '。http 页面请用手机录音机录好再选文件。', false);
+    });
+  }
+  function uploadMeeting(f){
+    if (f.size > 6 * 1024 * 1024) {
+      meetMsg('上传中… ' + f.name + '（' + (f.size / 1048576).toFixed(1) + ' MB，分片）');
+      uploadAudioChunked(f,
+        function(txt){ meetMsg(txt); },
+        function(path, total, secs){
+          meetMsg('已上传（' + (total / 1048576).toFixed(1) + ' MB，' + secs + 's），启动转写…');
+          startMinutes(path);
+        },
+        function(msg){ meetMsg('上传失败：' + msg, false); });
+      return;
+    }
+    meetMsg('上传中… ' + f.name + '（' + (f.size / 1048576).toFixed(1) + ' MB）');
+    var fr = new FileReader();
+    fr.onload = function(){
+      var b64 = String(fr.result).split(',')[1] || '';
+      fetch('/cgi-bin/agent?upload=1&noasr=1', {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({name: f.name, data: b64})
+      }).then(function(r){ return r.json(); }).then(function(j){
+        if (!j || !j.ok) throw new Error((j && j.error) || '上传失败');
+        startMinutes(j.path);
+      }).catch(function(e){ meetMsg('上传失败：' + e.message, false); });
+    };
+    fr.readAsDataURL(f);
+  }
+  function startMinutes(path){
+    meetMsg('已上传，启动转写…');
+    plugCall({op:'minutes', path: path}).then(function(d){
+      if (!d || d.error) {
+        var m = (d && d.error) || '未知错误';
+        meetMsg(m, false);
+        /* 内存不足时提供一次“暂停大模型再试”的按钮（默认不杀 llama） */
+        if (m.indexOf('内存不足') >= 0) {
+          var b = document.createElement('button');
+          b.type = 'button'; b.className = 'vbtn ghost'; b.textContent = '暂停大模型并重试';
+          b.onclick = function(){
+            meetMsg('已暂停大模型，重新开始转写…');
+            plugCall({op:'minutes', path: path, pause_llm: 1}).then(function(r2){
+              if (!r2 || r2.error) { meetMsg('启动失败：' + ((r2 && r2.error) || '未知'), false); return; }
+              var c2 = document.getElementById('vmeetCancel'); if (c2) c2.style.display = '';
+              document.getElementById('vmeetOut').innerHTML = '';
+              pollMinutes(true);
+            });
+          };
+          var mbox = document.getElementById('vmeetMsg');
+          if (mbox && mbox.parentNode) mbox.parentNode.insertBefore(b, mbox.nextSibling);
+        }
+        return;
+      }
+      var c = document.getElementById('vmeetCancel'); if (c) c.style.display = '';
+      document.getElementById('vmeetOut').innerHTML = '';
+      pollMinutes(true);
+    });
+  }
+  function pollMinutes(force){
+    if (MEET_POLL) clearInterval(MEET_POLL);
+    function tick(){
+      plugCall({op:'minutes_status'}).then(function(st){
+        if (!st || !st.job) { if (force) meetMsg('还没有任务'); clearInterval(MEET_POLL); MEET_POLL = null; return; }
+        force = false;
+        var pct = st.total > 0 ? Math.round(st.done * 100 / st.total) : 0;
+        if (st.failed) { meetMsg('失败：' + (st.msg || '看任务日志'), false); doneUI(st); return; }
+        if (st.stage === 'asr')
+          meetMsg('转写中 ' + st.done + '/' + st.total + ' 段（' + pct + '%），已用 ' + meetFmt(st.elapsed),
+                  st.preview ? false : true);
+        else if (st.stage === 'summary')
+          meetMsg('转写完成（' + st.total + ' 段），正在整理会议纪要…已用 ' + meetFmt(st.elapsed));
+        else if (st.stage === 'done') { meetMsg('已完成，用时 ' + meetFmt(st.elapsed)); doneUI(st); return; }
+        else meetMsg('处理中…');
+        if (!st.running && st.stage !== 'done' && !st.failed) meetMsg('任务已停止（没跑完），可以重点一次', false);
+      });
+    }
+    tick();
+    MEET_POLL = setInterval(tick, 5000);
+  }
+  function doneUI(st){
+    if (MEET_POLL) { clearInterval(MEET_POLL); MEET_POLL = null; }
+    var c = document.getElementById('vmeetCancel'); if (c) c.style.display = 'none';
+    var out = document.getElementById('vmeetOut'); if (!out) return;
+    var h = '';
+    if (st.preview) h += '<pre class="vmeet-pre">' + esc(st.preview) + '</pre>';
+    h += '<div class="vmeet-links">';
+    if (st.md) h += '<a href="/cgi-bin/agent?file=' + encodeURIComponent(st.md) + '">下载会议纪要 .md</a>';
+    if (st.docx) h += '<a href="/cgi-bin/agent?file=' + encodeURIComponent(st.docx) + '">下载 .docx</a>';
+    if (st.tr) h += '<a href="/cgi-bin/agent?file=' + encodeURIComponent(st.tr) + '">下载转写稿</a>';
+    h += '</div>';
+    out.innerHTML = h;
+  }
+
+  /* agent 气泡里的会议记录：每 4 秒读增量转写，边转边贴到气泡里 */
+  function followMinutes(bubble, out){
+    if (!out || out.indexOf('已开始转写') < 0) return;
+    var box = document.createElement('div');
+    box.className = 'mstream';
+    box.innerHTML = '<div class="mst-h">会议记录</div>'
+      + '<div class="mst-stage">转写中…</div>'
+      + '<pre class="mst-pre"></pre><div class="mst-links"></div>';
+    bubble.appendChild(box);
+    var pre = box.querySelector('.mst-pre'), stg = box.querySelector('.mst-stage'),
+        links = box.querySelector('.mst-links');
+    var off = 0, timer = null;
+    function fmt(s){ s = s | 0; return Math.floor(s / 60) + ':' + ('0' + (s % 60)).slice(-2); }
+    function readChunk(){
+      plugCall({op:'minutes_read', what:'transcript', offset:off, max:4000}).then(function(d){
+        if (d && d.data){ pre.textContent += d.data; off = d.next || off; pre.scrollTop = pre.scrollHeight; scrollDown(false); }
+      });
+    }
+    function tick(){
+      readChunk();
+      plugCall({op:'minutes_status'}).then(function(s){
+        if (!s || !s.job) return;
+        if (s.failed){ stg.textContent = '失败：' + (s.msg || ''); stg.classList.add('err'); clearInterval(timer); return; }
+        if (s.stage === 'asr')
+          stg.textContent = '转写中 ' + s.done + '/' + s.total + ' 段，已用 ' + fmt(s.elapsed)
+            + (s.mem_mb ? '，可用内存 ' + s.mem_mb + ' / ' + (s.mem_total_mb || '?') + ' MB' : '');
+        else if (s.stage === 'summary')
+          stg.textContent = '转写完成，正在整理纪要…已用 ' + fmt(s.elapsed);
+        else if (s.stage === 'done'){
+          stg.textContent = '完成，用时 ' + fmt(s.elapsed);
+          clearInterval(timer);
+          readChunk();
+          plugCall({op:'minutes_read', what:'minutes', offset:0, max:12000}).then(function(m){
+            if (m && m.data){
+              var w = document.createElement('div');
+              w.innerHTML = '<div class="mst-h">会议纪要</div>';
+              var p = document.createElement('pre');
+              p.className = 'mst-pre'; p.textContent = m.data;
+              w.appendChild(p); box.appendChild(w);
+              scrollDown(false);
+            }
+          });
+          if (s.md) links.innerHTML += '<a href="/cgi-bin/agent?file=' + encodeURIComponent(s.md) + '">下载纪要 .md</a>';
+          if (s.docx) links.innerHTML += '<a href="/cgi-bin/agent?file=' + encodeURIComponent(s.docx) + '">下载 .docx</a>';
+          if (s.tr) links.innerHTML += '<a href="/cgi-bin/agent?file=' + encodeURIComponent(s.tr) + '">下载转写稿</a>';
+        }
+      });
+    }
+    tick();
+    timer = setInterval(tick, 4000);
+  }
+
   function renderVoiceModels(rootId){
     var box = document.getElementById(rootId || 'vlmm');
     if (!box) return;
@@ -2962,17 +3374,28 @@
       var t = setInterval(function(){
         plugCall({op:'model_status', name:name}).then(function(st){
           if (!st) return;
+          var m2 = String(st.log || '').match(/\[[1-4]\/4\][^\r\n\\]*/g);
+          var stg = (m2 && m2.length) ? m2[m2.length - 1] : '';
           if (msg) {
-            var m2 = String(st.log || '').match(/\[[1-4]\/4\][^\r\n\\]*/g);
-            var stg = (m2 && m2.length) ? m2[m2.length - 1] : '';
             if (st.installed) msg.textContent = '已安装 ' + st.mb + ' MB';
-            /* 先看阶段：解包时 /tmp/mdl.pkg 还在，单看 dl_mb 会一直停在“下载中 140/140” */
-            else if (stg.indexOf('[1/4]') === 0 && st.dl_mb > 0)
-              msg.textContent = '下载中 ' + st.dl_mb + ' / ' + (st.exp_mb || '?') + ' MB';
-            else if (stg) msg.textContent = stg + '（解包 1~2 分钟，没有进度条）';
+            else if (st.failed) {
+              var lines = String(st.log || '').split(/[\r\n]+/), err = '';
+              for (var i = lines.length - 1; i >= 0; i--)
+                if (/失败|太小|拦截|空的/.test(lines[i])) { err = lines[i].trim(); break; }
+              msg.textContent = '安装失败：' + (err || '看日志');
+            }
+            else if (st.running !== 1) msg.textContent = '安装已停止（没装完），可以重点一次';
+            else if (stg.indexOf('[1/4]') === 0)
+              msg.textContent = '下载中 ' + (st.dl_mb || 0) + ' / ' + (st.exp_mb || '?')
+                              + ' MB（源太慢会自动换下一个）';
+            else if (stg.indexOf('[2/4]') === 0) msg.textContent = '解包中（1~2 分钟，没有进度条）';
+            else if (stg.indexOf('[3/4]') === 0) msg.textContent = '安装收尾（清理多余文件）';
             else msg.textContent = '安装中…';
           }
-          if (st.installed) { clearInterval(t); renderVoiceModels(box ? box.id : 'vlmm'); }
+          if (st.installed || st.failed || st.running !== 1) {
+            clearInterval(t);
+            if (st.installed) renderVoiceModels(box ? box.id : 'vlmm');
+          }
         });
       }, 4000);
     });
@@ -3089,9 +3512,13 @@
         '<div class="stabpane" data-pane="v">' +
           '<div class="plugtip">包里只带 matcha（中文女声 41MB）。中英双语和 kokoro 男声按需下载，装完自动清理冗余，不用了可以卸载回收空间</div>' +
           '<div id="vlmmSet" class="vlmm">读取中…</div>' +
+          '<h4 style="margin:16px 0 4px">语音识别模型</h4>' +
+          '<div class="plugtip">出厂不预置任何识别模型（最大的 228MB），全部按需下载。这里选中的模型用于「转成文字 / 中文优先 / 降噪识别 / 会议纪要」全部入口；切换后立即生效，不用重启。模型存放在 /opt/asr/models，卸载即回收空间；没装模型时转写会提示先下载。</div>' +
+          '<div id="vasr" class="vlmm">读取中…</div>' +
+          '<div id="vmeet" class="vmeet"></div>' +
         "</div>" +
         '<div class="qask-foot">' +
-          '<span class="ver">htm 3.1.139</span>' +
+          '<span class="ver">htm 3.1.186</span>' +
           '<button class="cancel">取消</button>' +
           '<button class="ok">保存</button>' +
         "</div>" +
@@ -3111,10 +3538,12 @@
         Array.prototype.forEach.call(mask.querySelectorAll(".stabpane"), function(pn){
           pn.classList.toggle("active", pn.getAttribute("data-pane") === t);
         });
-        if (t === "v") renderVoiceModels("vlmmSet");
+        if (t === "v") { renderVoiceModels("vlmmSet"); renderMeetingCard(); renderAsrModels("vasr"); }
       });
     })();
     renderVoiceModels('vlmmSet');
+    renderMeetingCard();
+    renderAsrModels('vasr');
 
     /* 拉一次环境信息，把插件列出来（勾选=启用） */
     (function(){

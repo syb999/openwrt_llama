@@ -18,6 +18,7 @@
 #include <unistd.h>
 #include <time.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <dirent.h>
 #include <sys/wait.h>
 #include <signal.h>
@@ -383,29 +384,49 @@ static char *op_model_install(const char *json_in) {
     sh_quote(M->url, q1, sizeof(q1));
     sh_quote(M->dir, q2, sizeof(q2));
     sh_quote(log, q3, sizeof(q3));
-    char sh[5200];
+    char sh[6000];
     snprintf(sh, sizeof(sh),
-        "( echo '[1/4] 下载'; rm -f /tmp/mdl.pkg; "
-        "curl -fL --retry 3 -o /tmp/mdl.pkg %s || { echo '下载失败（地址不通或 404）'; "
-        "rm -f /tmp/mdl.pkg " MDL_LOCK "; exit 1; }; "
-        "echo '[2/4] 解包'; ok=0; "
-        /* 板上 busybox tar 只有 -z（没有 -j / -J），吃不了 tar.bz2：
-         * 先用解压器解出 tar 流喂给 tar xf -，bz2 → gz → xz → 纯 tar 挨个试 */
-        "for d in bunzip2 gunzip xz; do "
-        "rm -rf /tmp/mdl_x; mkdir -p /tmp/mdl_x; "
-        "if [ $d = xz ]; then xz -dc /tmp/mdl.pkg 2>/dev/null | tar xf - -C /tmp/mdl_x && { ok=1; break; }; "
-        "else $d -c /tmp/mdl.pkg 2>/dev/null | tar xf - -C /tmp/mdl_x && { ok=1; break; }; fi; "
+        "( echo '[1/4] 下载'; DIR=%s; U=%s; rm -f /tmp/mdl.pkg; ok=0; "
+        "for u in \"$U\" \"https://gh-proxy.com/$U\" \"https://ghproxy.net/$U\"; do "
+        "echo \"下载源: $u\"; "
+        "if curl -fL -C - --retry 2 --connect-timeout 15 --speed-limit 4096 --speed-time 90 "
+        "-o /tmp/mdl.pkg \"$u\"; then ok=1; break; fi; "
+        "echo '这个源失败或太慢，换下一个'; "
+        "SZ=$(wc -c < /tmp/mdl.pkg 2>/dev/null || echo 0); "
+        "[ \"$SZ\" -gt 10000000 ] || rm -f /tmp/mdl.pkg; "
         "done; "
-        "if [ $ok = 0 ]; then rm -rf /tmp/mdl_x; mkdir -p /tmp/mdl_x; "
-        "tar xf /tmp/mdl.pkg -C /tmp/mdl_x && ok=1; fi; "
-        "[ $ok = 1 ] || { echo '解包失败（tar.bz2 / tar.gz / tar.xz / 纯 tar 都试过）'; "
+        "[ $ok = 1 ] || { echo '下载失败（GitHub 和两个加速源都试过）'; "
         "rm -f /tmp/mdl.pkg " MDL_LOCK "; exit 1; }; "
-        "echo '[3/4] 安装'; mkdir -p %s; "
-        "( cp -r /tmp/mdl_x/*/* %s/ 2>/dev/null || cp -r /tmp/mdl_x/* %s/ ); "
-        "cd %s && ( %s ); echo '[4/4] 完成'; du -sm %s; "
-        "rm -rf /tmp/mdl.pkg /tmp/mdl_x " MDL_LOCK " ) > %s 2>&1 & "
-        "echo $! > " MDL_LOCK,
-        q1, q2, q2, q2, q2, M->post[0] ? M->post : "true", q2, q3);
+        "SZ=$(wc -c < /tmp/mdl.pkg); "
+        "[ \"$SZ\" -gt 10000000 ] || { echo \"下载文件太小（$SZ 字节），多半被拦截\"; "
+        "rm -f /tmp/mdl.pkg " MDL_LOCK "; exit 1; }; "
+        "echo '[2/4] 解包'; NEW=\"$DIR.new\"; rm -rf \"$NEW\"; mkdir -p \"$NEW\"; "
+        "case \"$U\" in "
+        "*.tar.bz2|*.tbz2|*.tbz) TRY=\"bunzip2 gunzip xz\" ;; "
+        "*.tar.gz|*.tgz) TRY=\"gunzip bunzip2 xz\" ;; "
+        "*.tar.xz|*.txz) TRY=\"xz bunzip2 gunzip\" ;; "
+        "*) TRY=\"bunzip2 gunzip xz\" ;; esac; "
+        "ok=0; "
+        "for d in $TRY; do "
+        "rm -rf \"$NEW\"; mkdir -p \"$NEW\"; "
+        "if [ $d = xz ]; then xz -dc /tmp/mdl.pkg 2>/dev/null | tar xf - -C \"$NEW\" && { ok=1; break; }; "
+        "else $d -c /tmp/mdl.pkg 2>/dev/null | tar xf - -C \"$NEW\" && { ok=1; break; }; fi; "
+        "done; "
+        "if [ $ok != 1 ]; then rm -rf \"$NEW\"; mkdir -p \"$NEW\"; "
+        "tar xf /tmp/mdl.pkg -C \"$NEW\" && ok=1; fi; "
+        "[ $ok = 1 ] || { echo '解包失败（bz2/gz/xz/tar 都试过）'; "
+        "rm -rf \"$NEW\" /tmp/mdl.pkg " MDL_LOCK "; exit 1; }; "
+        "echo '[3/4] 安装'; set -- \"$NEW\"/*; "
+        "if [ $# -eq 1 ] && [ -d \"$1\" ]; then SRC=\"$1\"; else SRC=\"$NEW\"; fi; "
+        "[ -n \"$(ls -A \"$SRC\" 2>/dev/null | head -1)\" ] || { echo '解包后目录是空的'; "
+        "rm -rf \"$NEW\" /tmp/mdl.pkg " MDL_LOCK "; exit 1; }; "
+        "rm -rf \"$DIR\"; mkdir -p \"$DIR\"; "
+        "cp -a \"$SRC\"/. \"$DIR\"/ || { echo '拷贝到目标目录失败'; "
+        "rm -rf \"$NEW\"; rm -f /tmp/mdl.pkg " MDL_LOCK "; exit 1; }; "
+        "rm -rf \"$NEW\"; "
+        "cd \"$DIR\" && ( %s ); echo '[4/4] 完成'; du -sm \"$DIR\"; "
+        "rm -f /tmp/mdl.pkg " MDL_LOCK " ) > %s 2>&1 & echo $! > " MDL_LOCK,
+        q2, q1, M->post[0] ? M->post : "true", q3);
     int rc = system(sh);
     if (rc != 0) return jerr("启动安装任务失败");
     char *o = malloc(1000);
@@ -477,8 +498,21 @@ static char *op_model_status(const char *json_in) {
     }
     char esc[2600];
     jesc(tail, esc, sizeof(esc));
-    /* 装完的判定：日志跑到 [4/4]，或者目录已经够大（180MB 级的预设包） */
-    int done = log_done(log) || mb > 20;
+    /* 真在跑才算 running：只看日志非空会把失败残留也当成“安装中” */
+    int running = 0;
+    long lpid = 0;
+    FILE *lf = fopen(MDL_LOCK, "r");
+    if (lf) { if (fscanf(lf, "%ld", &lpid) != 1) lpid = 0; fclose(lf); }
+    if (lpid > 0 && kill((pid_t)lpid, 0) == 0) running = 1;
+    /* 装完的判定：目录里有东西、进程已退出，且（日志跑到 [4/4] 或体积够大）。
+     * 只看日志会把“卸了但日志还在”的模型误报成已装；
+     * 不判进程会把 [3/4] 收尾阶段就显示成“已安装”。 */
+    int done = dir_nonempty(mdir) && !running && (log_done(log) || mb > 20);
+    int failed = 0;
+    if (!done && !running &&
+        (strstr(tail, "失败") || strstr(tail, "太小") || strstr(tail, "拦截")
+         || strstr(tail, "解包后目录是空的")))
+        failed = 1;
     /* 下载阶段给页面一个真实数字：/tmp/mdl.pkg 现在多大（解包阶段已经删了，所以会是 0） */
     long dl_mb = 0;
     struct stat st_pkg;
@@ -487,16 +521,70 @@ static char *op_model_status(const char *json_in) {
     char *o = malloc(strlen(esc) + 900);
     if (!o) return NULL;
     snprintf(o, strlen(esc) + 900,
-        "{\"ok\":1,\"name\":\"%s\",\"installed\":%d,\"mb\":%ld,\"running\":%d,"
+        "{\"ok\":1,\"name\":\"%s\",\"installed\":%d,\"mb\":%ld,\"running\":%d,\"failed\":%d,"
         "\"dl_mb\":%ld,\"exp_mb\":%d,\"log\":\"%s\"}",
-        mname, done, mb, done ? 0 : (tail[0] ? 1 : 0), dl_mb, exp_mb, esc);
+        mname, done, mb, running, failed, dl_mb, exp_mb, esc);
     return o;
 }
 
 /* ---------- 语音转文字（sherpa-onnx sense-voice，中/英/日/韩/粤） ----------
- * 输入任意音频（mp3/wav/m4a/ogg…）：ffmpeg 转 16k 单声道裸流 →
- * /opt/asr/asr_sherpa 模型目录 raw → 一行文本。
- * asr_sherpa 是 aarch64 glibc 程序（板上 musl），走 /opt/glibc 的 loader。 */
+ * 输入任意音频（mp3/wav/m4a/ogg…）：ffmpeg 转 16k 单声道 wav →
+ * /opt/asr/asr_sherpa（板上自编的 glibc 小程序）→ 一行文本。 */
+#define ASR_MODEL_DIR "/opt/asr/model"
+#define ASR_MODELS    "/opt/asr/models"
+#define ASR_ACTIVE    "/opt/asr/active"
+#define ASR_LOADER    "/opt/glibc/ld-linux-aarch64.so.1"
+
+/* 当前识别模型目录：优先 /opt/asr/active 指向的 models/<name>，否则内置 /opt/asr/model */
+static const char *asr_dir(void) {
+    static char d[360];
+    char n[64] = {0};
+    FILE *f = fopen(ASR_ACTIVE, "r");
+    if (f) {
+        if (!fgets(n, sizeof(n), f)) n[0] = 0;
+        fclose(f);
+    }
+    size_t L = strlen(n);
+    while (L > 0 && (n[L-1] == '\n' || n[L-1] == '\r' || n[L-1] == ' ')) n[--L] = 0;
+    for (char *q = n; *q; q++) if (!(islower((unsigned char)*q) || isdigit((unsigned char)*q) || *q == '-')) { n[0] = 0; break; }
+    if (n[0]) {
+        snprintf(d, sizeof(d), ASR_MODELS "/%s", n);
+        char t[400];
+        snprintf(t, sizeof(t), "%s/tokens.txt", d);
+        if (access(t, R_OK) == 0) return d;
+    }
+    snprintf(d, sizeof(d), ASR_MODELS "/sense-voice");
+    char t2[400];
+    snprintf(t2, sizeof(t2), "%s/tokens.txt", d);
+    if (access(t2, R_OK) == 0) return d;
+    snprintf(d, sizeof(d), "%s", ASR_MODEL_DIR);
+    return d;
+}
+static long mem_avail_kb(void);
+static void mem_reclaim(void);
+static int asr_ok(void) {
+    char p[500];
+    const char *d = asr_dir();
+    snprintf(p, sizeof(p), "%s/model.int8.onnx", d);
+    if (access("/opt/asr/asr_sherpa", X_OK) != 0 || access(p, R_OK) != 0) return 0;
+    snprintf(p, sizeof(p), "%s/tokens.txt", d);
+    return access(p, R_OK) == 0;
+}
+
+/* 音频时长（秒）；ffprobe 读不出来就返回 0 */
+static long media_secs(const char *path) {
+    char q[1300], cmd[1500], line[64] = {0};
+    sh_quote(path, q, sizeof(q));
+    snprintf(cmd, sizeof(cmd),
+             "ffprobe -v error -show_entries format=duration -of default=nw=1:nk=1 %s 2>/dev/null",
+             q);
+    FILE *p = popen(cmd, "r");
+    if (!p) return 0;
+    if (!fgets(line, sizeof(line), p)) line[0] = 0;
+    pclose(p);
+    return (long)atof(line);
+}
+
 static char *run_asr(const char *json_in) {
     char path[600] = {0}, lang[16] = {0};
     if (jget(json_in, "path", path, sizeof(path)) != 0 || !path[0]) {
@@ -522,58 +610,790 @@ static char *run_asr(const char *json_in) {
         }
     }
     if (!path[0]) return jerr("没有可识别的音频：给 path=音频文件，或先上传一段录音");
-    if (access("/opt/asr/asr_sherpa", X_OK) != 0)
-        return jerr("板上没装识别程序（/opt/asr/asr_sherpa）。它是 sherpa-onnx sense-voice 的 aarch64 版本。");
-    if (access("/opt/asr/model/model.int8.onnx", R_OK) != 0)
-        return jerr("缺识别模型：/opt/asr/model/model.int8.onnx（sense-voice 中英日韩粤）");
-
-    char raw[700];
-    snprintf(raw, sizeof(raw), WORK_DIR "/gen/.asr_%ld_%d.raw", (long)time(NULL), (int)getpid());
-    char qp[1300], qr[1500];
-    sh_quote(path, qp, sizeof(qp));
-    sh_quote(raw, qr, sizeof(qr));
-    char cmd[3000];
-    snprintf(cmd, sizeof(cmd),
-             "ffmpeg -v error -y -i %s -ar 16000 -ac 1 -f s16le %s >/dev/null 2>&1", qp, qr);
-    if (system(cmd) != 0) { unlink(raw); return jerr("音频解码失败（ffmpeg 转 16k 单声道没成功）"); }
-
-    char cmd2[3000];
-    snprintf(cmd2, sizeof(cmd2),
-             "env LD_LIBRARY_PATH=/opt/glibc:/opt/asr/lib /opt/glibc/ld-linux-aarch64.so.1 "
-             "/opt/asr/asr_sherpa /opt/asr/model %s 2>/dev/null", qr);
-    FILE *pp = popen(cmd2, "r");
-    if (!pp) { unlink(raw); return jerr("识别程序启动失败"); }
-    static char text[8000];
-    size_t n = 0;
-    text[0] = 0;
-    while (n + 1 < sizeof(text) && fgets(text + n, (int)(sizeof(text) - n), pp)) {
-        n = strlen(text);
-        while (n > 0 && (text[n - 1] == '\n' || text[n - 1] == '\r')) text[--n] = 0;
+    jget(json_in, "lang", lang, sizeof(lang));
+    for (char *q = lang; *q; q++) if (!isalnum((unsigned char)*q)) { lang[0] = 0; break; }
+    if (!asr_ok())
+        return jerr("还没下载识别模型：打开 LuCI 服务→Llama→语音设置→语音识别模型，下载一个再试");
+    /* 先回收缓存，仍不足就直接说内存不足（不偷偷停 llama） */
+    {
+        long av = mem_avail_kb();
+        if (av < 900 * 1024) {
+            mem_reclaim();
+            sleep(1);
+            av = mem_avail_kb();
+        }
+        if (av < 900 * 1024) {
+            char em[300];
+            snprintf(em, sizeof(em),
+                     "内存不足：可用 %ld MB，语音转写需要约 900 MB。"
+                     "请先停掉 docker/gitea 等占用，或降低同时运行的任务", av / 1024);
+            return jerr(em);
+        }
     }
-    pclose(pp);
-    unlink(raw);
-    if (!text[0]) return jerr("没识别出内容（音频是静音、太短，或语种不支持）");
 
-    char esc[16000];
+    mkdir(WORK_DIR, 0777);
+    mkdir(WORK_DIR "/gen", 0777);
+    long dur = media_secs(path);
+    long ts = (long)time(NULL);
+    char qp[1300], qmd[1600];
+    sh_quote(path, qp, sizeof(qp));
+    sh_quote(asr_dir(), qmd, sizeof(qmd));
+    static char text[64000];
+    text[0] = 0;
+    char af[260];
+    snprintf(af, sizeof(af), "loudnorm=I=-16:TP=-1.5:LRA=11,highpass=f=80%s",
+             jget_num(json_in, "denoise", 0) >= 1 ? ",afftdn=nf=-25" : "");
+    char envpre[64];
+    snprintf(envpre, sizeof(envpre), "env ASR_LANG=%s ", lang);
+
+    if (dur > 32) {
+        /* sense-voice 是非流式模型：超过 ~30 秒只出前一小段
+         * （实测 3 分钟录音只转出 25 秒文字）。必须切片，25 秒一段。 */
+        char sdir[700];
+        snprintf(sdir, sizeof(sdir), WORK_DIR "/gen/.asrseg_%ld_%d", ts, (int)getpid());
+        mkdir(sdir, 0777);
+        char qs[1500];
+        sh_quote(sdir, qs, sizeof(qs));
+        char cmd[3200];
+        snprintf(cmd, sizeof(cmd),
+                 "ffmpeg -v error -y -i %s -af %s "
+                 "-ar 16000 -ac 1 -f segment -segment_time 25 -reset_timestamps 1 %s/seg_%%03d.wav "
+                 ">/dev/null 2>&1", qp, af, qs);
+        if (system(cmd) != 0) {
+            snprintf(cmd, sizeof(cmd),
+                     "ffmpeg -v error -y -i %s -ar 16000 -ac 1 -f segment -segment_time 25 "
+                     "-reset_timestamps 1 %s/seg_%%03d.wav >/dev/null 2>&1", qp, qs);
+            if (system(cmd) != 0) {
+                char rc[1600];
+                snprintf(rc, sizeof(rc), "rm -rf %s", qs);
+                system(rc);
+                return jerr("音频解码失败（ffmpeg 转 16k 单声道没成功）");
+            }
+        }
+        char cmd2[3600];
+        snprintf(cmd2, sizeof(cmd2),
+                 "%s ASR_TABBED=1 LD_LIBRARY_PATH=/opt/glibc:/opt/asr/lib " ASR_LOADER " "
+                 "/opt/asr/asr_sherpa %s %s/seg_*.wav 2>/dev/null", envpre, qmd, qs);
+        FILE *pp = popen(cmd2, "r");
+        if (pp) {
+            char line[4096];
+            size_t n = 0;
+            while (fgets(line, sizeof(line), pp)) {
+                char *tab = strchr(line, '\t');
+                const char *t = tab ? tab + 1 : line;
+                size_t L = strlen(t);
+                while (L > 0 && (t[L - 1] == '\n' || t[L - 1] == '\r' || t[L - 1] == ' ')) L--;
+                if (L == 0) continue;
+                if (n && n + 1 < sizeof(text)) text[n++] = ' ';
+                if (n + L >= sizeof(text) - 2) L = sizeof(text) - 2 - n;
+                memcpy(text + n, t, L);
+                n += L;
+                text[n] = 0;
+            }
+            pclose(pp);
+        }
+        char rc[1600];
+        snprintf(rc, sizeof(rc), "rm -rf %s", qs);
+        system(rc);
+    } else {
+        char wav[700];
+        snprintf(wav, sizeof(wav), WORK_DIR "/gen/.asr_%ld_%d.wav", ts, (int)getpid());
+        char qw[1500];
+        sh_quote(wav, qw, sizeof(qw));
+        char cmd[3000];
+        snprintf(cmd, sizeof(cmd),
+                 "ffmpeg -v error -y -i %s -af %s "
+                 "-ar 16000 -ac 1 %s >/dev/null 2>&1", qp, af, qw);
+        if (system(cmd) != 0) {
+            snprintf(cmd, sizeof(cmd),
+                     "ffmpeg -v error -y -i %s -ar 16000 -ac 1 %s >/dev/null 2>&1", qp, qw);
+            if (system(cmd) != 0) {
+                unlink(wav);
+                return jerr("音频解码失败（ffmpeg 转 16k 单声道没成功）");
+            }
+        }
+        char cmd2[3200];
+        snprintf(cmd2, sizeof(cmd2),
+                 "%s LD_LIBRARY_PATH=/opt/glibc:/opt/asr/lib " ASR_LOADER " "
+                 "/opt/asr/asr_sherpa %s %s 2>/dev/null", envpre, qmd, qw);
+        FILE *pp = popen(cmd2, "r");
+        if (pp) {
+            size_t n = 0;
+            while (n + 1 < sizeof(text) && fgets(text + n, (int)(sizeof(text) - n), pp)) {
+                n = strlen(text);
+                while (n > 0 && (text[n - 1] == '\n' || text[n - 1] == '\r')) text[--n] = 0;
+            }
+            pclose(pp);
+        }
+        unlink(wav);
+    }
+    if (!text[0])
+        return jerr("没识别出内容（静音/离麦太远/语种不支持）。文件保留在原路径，可改用会议记录（分段+音量归一）再试");
+
+    static char esc[96000];
     jesc(text, esc, sizeof(esc));
+    /* answer 里只放前 160 字节预览：以前把整段文本又塞一遍，
+     * 长录音时 JSON 缓冲区算小了一半，返回被截断 → 调用方解析失败，
+     * 表现成“没识别出内容”（其实识别成功了）。 */
+    size_t cut = strlen(text);
+    if (cut > 160) {
+        cut = 160;
+        while (cut > 0 && ((unsigned char)text[cut] & 0xC0) == 0x80) cut--;
+    }
+    char pv[400];
+    snprintf(pv, sizeof(pv), "%.*s%s", (int)cut, text, strlen(text) > cut ? "…" : "");
+    static char ans[800];
+    jesc(pv, ans, sizeof(ans));
     /* 同时落一份 .txt，方便后续当上传文件继续问 */
     char txtpath[700];
     snprintf(txtpath, sizeof(txtpath), "%s.txt", path);
     FILE *of = fopen(txtpath, "w");
     if (of) { fwrite(text, 1, strlen(text), of); fclose(of); }
 
-    size_t cap = strlen(esc) + 1200;
+    size_t cap = strlen(esc) + strlen(ans) + 1200;
     char *o = malloc(cap);
     if (!o) return NULL;
     snprintf(o, cap,
         "{\"ok\":1,\"text\":\"%s\",\"path\":\"%s\",\"file\":\"%s\",\"chars\":%zu,"
-        "\"engine\":\"sherpa-onnx sense-voice (zh/en/ja/ko/yue, CPU)\","
+        "\"engine\":\"sherpa-onnx offline (CPU)\",\"model\":\"%s\","
         "\"answer\":\"转写完成（%zu 字）：%s\"}",
-        esc, txtpath, txtpath, strlen(text), strlen(text), esc);
+        esc, txtpath, txtpath, strlen(text),
+        strstr(asr_dir(), "/models/") ? strrchr(asr_dir(), '/') + 1 : "sense-voice",
+        strlen(text), ans);
     (void)lang;
     return o;
 }
 
+
+/* ---------- 内存：先回收，不够就明确报错（默认不杀 llama） ---------- */
+static long mem_avail_kb(void) {
+    FILE *f = fopen("/proc/meminfo", "r");
+    if (!f) return 0;
+    char line[256];
+    long kb = 0;
+    while (fgets(line, sizeof(line), f)) {
+        if (!strncmp(line, "MemAvailable:", 13)) {
+            kb = atol(line + 13);
+            break;
+        }
+    }
+    fclose(f);
+    return kb;
+}
+
+static long mem_total_kb(void) {
+    FILE *f = fopen("/proc/meminfo", "r");
+    if (!f) return 0;
+    char line[256];
+    long kb = 0;
+    while (fgets(line, sizeof(line), f)) {
+        if (!strncmp(line, "MemTotal:", 9)) { kb = atol(line + 9); break; }
+    }
+    fclose(f);
+    return kb;
+}
+
+static void mem_reclaim(void) {
+    system("sync");
+    system("echo 3 > /proc/sys/vm/drop_caches 2>/dev/null");
+}
+
+/* 需要约 900MB：ASR 进程实测 RSS ~590MB，留余量 */
+
+/* ---------- 会议记录：录音 → 分段转写 → 大模型整理成会议纪要 ----------
+ * 长录音不能走同步 asr（CGI 会挂、文本也会被截断）。这里起后台任务：
+ * ffmpeg 每 45 秒切一段 → asr_sherpa 一次加载模型顺序跑完所有段 →
+ * transcript.md（带【mm:ss】时间戳）→ meeting_minutes.py 分段总结 → minutes.md/.docx。
+ * 进度写在 $D/progress（stage|done|total），页面轮询 op=minutes_status。 */
+static void latest_audio(char *out, size_t cap) {
+    out[0] = 0;
+    DIR *d = opendir(WORK_DIR "/uploads");
+    if (!d) return;
+    struct dirent *e;
+    struct stat st2;
+    time_t best = 0;
+    while ((e = readdir(d)) != NULL) {
+        const char *x = strrchr(e->d_name, '.');
+        if (!x) continue;
+        if (strcasecmp(x, ".mp3") && strcasecmp(x, ".wav") && strcasecmp(x, ".m4a") &&
+            strcasecmp(x, ".ogg") && strcasecmp(x, ".aac") && strcasecmp(x, ".flac") &&
+            strcasecmp(x, ".webm") && strcasecmp(x, ".mp4"))
+            continue;
+        char fp[900];
+        snprintf(fp, sizeof(fp), WORK_DIR "/uploads/%s", e->d_name);
+        if (stat(fp, &st2) == 0 && st2.st_mtime >= best) {
+            best = st2.st_mtime;
+            snprintf(out, cap, "%s", fp);
+        }
+    }
+    closedir(d);
+}
+
+static char *op_minutes(const char *json_in) {
+    char path[600] = {0}, title[120] = {0};
+    jget(json_in, "path", path, sizeof(path));
+    jget(json_in, "title", title, sizeof(title));
+    if (!path[0]) latest_audio(path, sizeof(path));
+    if (!path[0]) return jerr("没有音频：先上传一段录音，或给 path=");
+    if (access(path, R_OK) != 0) return jerr("音频文件不存在");
+    if (!asr_ok())
+        return jerr("还没下载识别模型：打开 LuCI 服务→Llama→语音设置→语音识别模型，下载一个再试");
+    if (access("/opt/llama/agent/meeting_minutes.py", R_OK) != 0)
+        return jerr("缺纪要脚本 /opt/llama/agent/meeting_minutes.py");
+
+    if (access("/opt/llama/agent/minutes_run.sh", R_OK) != 0)
+        return jerr("缺长录音脚本 /opt/llama/agent/minutes_run.sh");
+
+    /* 长录音策略：
+     *  - >10 分钟：转写期间停 llama（3B 常驻 3.3GB，和 ASR 抢内存），并行 2 路加快；
+     *  - 短录音：内存够就不动 llama；
+     *  - 空间不够提前报错，别跑到一半炸。 */
+    long dur = media_secs(path);
+    if (dur < 0) dur = 0;
+    long avail = mem_avail_kb();
+    if (avail < 900 * 1024) {
+        mem_reclaim();
+        sleep(2);
+        avail = mem_avail_kb();
+    }
+    long total = mem_total_kb();
+    int long_audio = dur > 600;
+    /* 内存策略：
+     *  - 8G 板（jp_tv 等）：3B + 双路 ASR 塞得下，长录音也不停 llama；
+     *  - 4G 板：长录音双路 ASR 必须停 llama，否则 OOM；
+     *  - 短录音只开 1 路，内存够就不动 llama。
+     * 单路/双路各按 ~700MB 估，再留 300MB 余量。 */
+    int workers = long_audio ? 2 : 1;
+    long need_kb = (long)workers * 700 * 1024 + 300 * 1024;
+    int pause_llm = 0;
+    if (jget_num(json_in, "pause_llm", 0) >= 1) {
+        pause_llm = 1;
+    } else if (long_audio && total > 0 && total < 6L * 1024 * 1024) {
+        pause_llm = 1;                      /* 4G 板长录音：没有余量 */
+    } else if (avail < need_kb) {
+        pause_llm = 1;                      /* 可用内存不够双路 */
+    }
+
+    struct statvfs sv;
+    long free_mb = 0;
+    if (statvfs("/tmp", &sv) == 0)
+        free_mb = (long)sv.f_bavail * (long)sv.f_frsize / (1024 * 1024);
+    /* 16k/16bit 单声道约 32KB/s；源音频 + 分段两份，按 64KB/s 估 */
+    long need_mb = dur * 64 / 1024 + 150;
+    if (free_mb > 0 && free_mb < need_mb) {
+        char em[400];
+        snprintf(em, sizeof(em),
+                 "临时空间不足：这段录音约 %ld 分钟，转写需要 /tmp 约 %ld MB，现在只剩 %ld MB。"
+                 "先清理 /tmp 里的旧任务/录音，或分段上传后再转", dur / 60, need_mb, free_mb);
+        return jerr(em);
+    }
+
+    mkdir(WORK_DIR, 0777);
+    mkdir(WORK_DIR "/gen", 0777);
+    long ts = (long)time(NULL);
+    char job[700], progress[760], latest[760];
+    snprintf(job, sizeof(job), WORK_DIR "/gen/min_%ld", ts);
+    snprintf(progress, sizeof(progress), "%s/progress", job);
+    snprintf(latest, sizeof(latest), WORK_DIR "/gen/minutes.latest");
+    if (mkdir(job, 0777) != 0) return jerr("建任务目录失败");
+
+    char qjob[1500], qaud[1500], qadir[1600];
+    sh_quote(job, qjob, sizeof(qjob));
+    sh_quote(asr_dir(), qadir, sizeof(qadir));
+    sh_quote(path, qaud, sizeof(qaud));
+    char ftr[760], fmd[760];
+    snprintf(ftr, sizeof(ftr), WORK_DIR "/gen/transcript_%ld.md", ts);
+    snprintf(fmd, sizeof(fmd), WORK_DIR "/gen/minutes_%ld.md", ts);
+    FILE *lf = fopen(latest, "w");
+    if (lf) { fwrite(job, 1, strlen(job), lf); fclose(lf); }
+
+    char sh[1600];
+    snprintf(sh, sizeof(sh),
+        "( /bin/sh /opt/llama/agent/minutes_run.sh %s %s %s %d %d ) "
+        "> %s/job.log 2>&1 & echo $! > %s/pid",
+        qaud, qjob, qadir, pause_llm, workers, qjob, qjob);
+
+    int rc = system(sh);
+    if (rc != 0) return jerr("启动会议记录任务失败");
+    char *o = malloc(1500);
+    if (!o) return NULL;
+    snprintf(o, 1700,
+        "{\"ok\":1,\"job\":\"%s\",\"minutes\":\"%s\",\"transcript\":\"%s\","
+        "\"pause_llm\":%d,\"workers\":%d,"
+        "\"answer\":\"已开始转写（25 秒一段，%d 路并行；%s）。进度和已转文字看 设置→语音模型→会议记录\"}"
+        , job, fmd, ftr, pause_llm, workers, workers,
+        pause_llm ? "内存不足，本次转写暂停大模型，转完自动恢复"
+                  : "内存充足，大模型保持在线");
+    return o;
+}
+
+static char *op_minutes_status(const char *json_in) {
+    (void)json_in;
+    char latest[760];
+    snprintf(latest, sizeof(latest), WORK_DIR "/gen/minutes.latest");
+    FILE *lf = fopen(latest, "r");
+    if (!lf) return strdup("{\"ok\":1,\"job\":0,\"answer\":\"还没有会议记录任务\"}");
+    char job[700] = {0};
+    if (!fgets(job, sizeof(job), lf)) job[0] = 0;
+    fclose(lf);
+    size_t jl = strlen(job);
+    while (jl > 0 && (job[jl - 1] == '\n' || job[jl - 1] == '\r')) job[--jl] = 0;
+    if (!job[0] || access(job, F_OK) != 0)
+        return strdup("{\"ok\":1,\"job\":0,\"answer\":\"还没有会议记录任务\"}");
+
+    char stage[32] = "asr", msg[300] = "";
+    int a = 0, b = 0;
+    char pf[760];
+    snprintf(pf, sizeof(pf), "%s/progress", job);
+    FILE *p = fopen(pf, "r");
+    if (p) {
+        char line[400] = {0};
+        if (fgets(line, sizeof(line), p)) {
+            char *s1 = strchr(line, '|');
+            if (s1) {
+                *s1 = 0;
+                snprintf(stage, sizeof(stage), "%s", line);
+                char *s2 = strchr(s1 + 1, '|');
+                if (s2) { *s2 = 0; a = atoi(s1 + 1); b = atoi(s2 + 1); }
+                else snprintf(msg, sizeof(msg), "%s", s1 + 1);
+            }
+        }
+        fclose(p);
+    }
+    int running = 0;
+    char pidf[760];
+    snprintf(pidf, sizeof(pidf), "%s/pid", job);
+    FILE *k = fopen(pidf, "r");
+    if (k) {
+        long pid = 0;
+        if (fscanf(k, "%ld", &pid) == 1 && pid > 0 && kill((pid_t)pid, 0) == 0) running = 1;
+        fclose(k);
+    }
+    long ts = 0;
+    const char *us = strrchr(job, '_');
+    if (us) ts = atol(us + 1);
+    long elapsed = ts > 0 ? (long)time(NULL) - ts : 0;
+    if (elapsed < 0) elapsed = 0;
+
+    char mdp[760], trp[760];
+    snprintf(mdp, sizeof(mdp), "%s/minutes.md", job);
+    snprintf(trp, sizeof(trp), "%s/transcript.md", job);
+    long mdsz = 0, trsz = 0;
+    struct stat st2;
+    if (stat(mdp, &st2) == 0) mdsz = (long)st2.st_size;
+    if (stat(trp, &st2) == 0) trsz = (long)st2.st_size;
+    int done = !running && strstr(stage, "done") != NULL;
+    int failed = strstr(stage, "fail") != NULL;
+
+    /* 预览：纪要出来给纪要开头；还没出来给转写结尾 */
+    char prev[2000] = {0};
+    FILE *vf = fopen(mdsz > 0 ? mdp : trp, "r");
+    if (vf) {
+        size_t rd;
+        if (mdsz > 0) { rd = fread(prev, 1, sizeof(prev) - 1, vf); }
+        else {
+            fseek(vf, 0, SEEK_END);
+            long sz = ftell(vf);
+            fseek(vf, sz > 1500 ? sz - 1500 : 0, SEEK_SET);
+            rd = fread(prev, 1, sizeof(prev) - 1, vf);
+        }
+        prev[rd] = 0;
+        fclose(vf);
+    }
+    static char esc[6000];
+    jesc(prev, esc, sizeof(esc));
+    char mdbase[64] = "", dxbase[64] = "", trbase[64] = "";
+    if (ts > 0) {
+        snprintf(mdbase, sizeof(mdbase), "minutes_%ld.md", ts);
+        snprintf(dxbase, sizeof(dxbase), "minutes_%ld.docx", ts);
+        snprintf(trbase, sizeof(trbase), "transcript_%ld.md", ts);
+    }
+    char *o = malloc(strlen(esc) + 1600);
+    if (!o) return NULL;
+    snprintf(o, strlen(esc) + 1600,
+        "{\"ok\":1,\"job\":1,\"stage\":\"%s\",\"done\":%d,\"total\":%d,\"running\":%d,"
+        "\"failed\":%d,\"elapsed\":%ld,\"md_bytes\":%ld,\"transcript_bytes\":%ld,"
+        "\"mem_mb\":%ld,\"mem_total_mb\":%ld,"
+        "\"md\":\"%s\",\"docx\":\"%s\",\"tr\":\"%s\","
+        "\"msg\":\"%s\",\"preview\":\"%s\"}",
+        stage, a, b, running, failed, elapsed, mdsz, trsz,
+        mem_avail_kb() / 1024, mem_total_kb() / 1024,
+        mdbase, dxbase, trbase, msg, esc);
+    return o;
+}
+
+static char *op_minutes_read(const char *json_in) {
+    char what[24] = "transcript";
+    jget(json_in, "what", what, sizeof(what));
+    long off = (long)jget_num(json_in, "offset", 0);
+    long want = (long)jget_num(json_in, "max", 4000);
+    if (want <= 0 || want > 12000) want = 4000;
+
+    char latest[760];
+    snprintf(latest, sizeof(latest), WORK_DIR "/gen/minutes.latest");
+    FILE *lf = fopen(latest, "r");
+    if (!lf) return jerr("还没有会议记录任务");
+    char job[700] = {0};
+    if (!fgets(job, sizeof(job), lf)) job[0] = 0;
+    fclose(lf);
+    size_t jl = strlen(job);
+    while (jl > 0 && (job[jl - 1] == '\n' || job[jl - 1] == '\r')) job[--jl] = 0;
+    if (!job[0]) return jerr("还没有会议记录任务");
+
+    char fp[800];
+    if (!strcmp(what, "minutes")) {
+        long ts = 0;
+        const char *us = strrchr(job, '_');
+        if (us) ts = atol(us + 1);
+        snprintf(fp, sizeof(fp), WORK_DIR "/gen/minutes_%ld.md", ts);
+        if (access(fp, R_OK) != 0)
+            snprintf(fp, sizeof(fp), "%s/minutes.md", job);
+    } else {
+        snprintf(fp, sizeof(fp), "%s/transcript.md", job);
+    }
+    FILE *f = fopen(fp, "r");
+    if (!f) return strdup("{\"ok\":1,\"data\":\"\",\"next\":0,\"size\":0,\"eof\":1}");
+    fseek(f, 0, SEEK_END);
+    long size = ftell(f);
+    if (off < 0) off = 0;
+    if (off > size) off = size;
+    fseek(f, off, SEEK_SET);
+    /* 起点落在 UTF-8 续字节上就往后挪到字符开头；0 或字符边界不动 */
+    if (off > 0 && off < size) {
+        int c = fgetc(f);
+        while (c != EOF && (c & 0xC0) == 0x80) {
+            off++;
+            c = fgetc(f);
+        }
+        fseek(f, off, SEEK_SET);
+    }
+    char buf[14000];
+    size_t got = fread(buf, 1, (size_t)want + 4, f);
+    size_t n = got;
+    if (got > (size_t)want) {
+        n = (size_t)want;
+        /* 切点落在续字节上就往回退到字符边界（buf[n] 是第一个不取的字节） */
+        while (n > 0 && ((unsigned char)buf[n] & 0xC0) == 0x80) n--;
+    }
+    buf[n] = 0;
+    fclose(f);
+    static char esc[40000];
+    jesc(buf, esc, sizeof(esc));
+    char *o = malloc(strlen(esc) + 300);
+    if (!o) return NULL;
+    snprintf(o, strlen(esc) + 300,
+             "{\"ok\":1,\"data\":\"%s\",\"next\":%ld,\"size\":%ld,\"eof\":%d}",
+             esc, off + (long)n, size, (off + (long)n) >= size);
+    return o;
+}
+
+
+/* ---------- 识别模型管理：可选下载（模型都很大，按需装） ----------
+ * 位置：/opt/asr/models/<name>/；当前用哪个写在 /opt/asr/active。
+ * 内置 sense-voice 仍在 /opt/asr/model，不参与下载/卸载。 */
+typedef struct {
+    const char *name, *title, *desc, *repo;
+    int mb, builtin;
+    long bytes;                 /* 期望的文件字节数，用来校验下载完整性 */
+} asr_cat_t;
+
+static const asr_cat_t ASR_CAT[] = {
+    {"sense-voice", "SenseVoice 多语种",
+     "中/英/日/韩/粤五语种，速度中等，适合日常会议与混合语种；228MB，需下载。下载后点「设为当前」即可用",
+     "csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17", 228, 0, 239233841},
+    {"paraformer-zh", "Paraformer 中文高精度",
+     "中文识别准确率更高，自带标点与数字规整；速度略慢于 SenseVoice，适合纯中文会议。下载后需点「选为当前」",
+     "csukuangfj/sherpa-onnx-paraformer-zh-2024-03-09", 227, 0, 227330205},
+    {"paraformer-zh-small", "Paraformer 中文轻量",
+     "体积约为高精度版的 1/3，速度快一倍，准确率略低；4G 板长时间转写或内存紧张时推荐",
+     "csukuangfj/sherpa-onnx-paraformer-zh-small-2024-03-09", 82, 0, 81828675},
+    {NULL, NULL, NULL, NULL, 0, 0, 0}
+};
+
+static const asr_cat_t *asr_find(const char *n) {
+    for (int i = 0; ASR_CAT[i].name; i++)
+        if (!strcmp(ASR_CAT[i].name, n)) return &ASR_CAT[i];
+    return NULL;
+}
+
+static void asr_active_name(char *out, size_t cap) {
+    snprintf(out, cap, "sense-voice");
+    FILE *f = fopen(ASR_ACTIVE, "r");
+    if (!f) return;
+    char n[64] = {0};
+    if (!fgets(n, sizeof(n), f)) n[0] = 0;
+    fclose(f);
+    size_t L = strlen(n);
+    while (L > 0 && (n[L - 1] == '\n' || n[L - 1] == '\r' || n[L - 1] == ' ')) n[--L] = 0;
+    for (char *q = n; *q; q++)
+        if (!(islower((unsigned char)*q) || isdigit((unsigned char)*q) || *q == '-')) return;
+    if (n[0] && asr_find(n)) snprintf(out, cap, "%s", n);
+}
+
+static void asr_install_dir(const char *name, char *out, size_t cap) {
+    snprintf(out, cap, ASR_MODELS "/%s", name);
+}
+
+static int asr_install_exists(const char *name) {
+    char d[400], p[500];
+    asr_install_dir(name, d, sizeof(d));
+    snprintf(p, sizeof(p), "%s/model.int8.onnx", d);
+    if (access(p, R_OK) != 0) return 0;
+    snprintf(p, sizeof(p), "%s/tokens.txt", d);
+    if (access(p, R_OK) != 0) return 0;
+    const asr_cat_t *m = asr_find(name);
+    if (m && m->bytes > 0) {
+        struct stat st;
+        snprintf(p, sizeof(p), "%s/model.int8.onnx", d);
+        if (stat(p, &st) != 0 || st.st_size != m->bytes) return 0;
+    }
+    return 1;
+}
+
+static int asr_legacy_exists(void) {
+    return access(ASR_MODEL_DIR "/model.int8.onnx", R_OK) == 0 &&
+           access(ASR_MODEL_DIR "/tokens.txt", R_OK) == 0;
+}
+
+static void asr_model_dir_of(const char *name, char *out, size_t cap) {
+    if (asr_install_exists(name)) snprintf(out, cap, ASR_MODELS "/%s", name);
+    else if (!strcmp(name, "sense-voice")) snprintf(out, cap, "%s", ASR_MODEL_DIR);
+    else snprintf(out, cap, ASR_MODELS "/%s", name);
+}
+
+static int asr_installed(const char *name) {
+    if (asr_install_exists(name)) return 1;
+    return !strcmp(name, "sense-voice") && asr_legacy_exists();
+}
+
+/* 真正可用的当前模型：active 指向的模型必须已安装，否则视为没有 */
+static void asr_effective_active(char *out, size_t cap) {
+    char n[64];
+    asr_active_name(n, sizeof(n));
+    if (n[0] && asr_installed(n)) snprintf(out, cap, "%s", n);
+    else out[0] = 0;
+}
+
+static long asr_bytes(const char *name) {
+    char d[400], p[500];
+    struct stat st;
+    asr_model_dir_of(name, d, sizeof(d));
+    snprintf(p, sizeof(p), "%s/model.int8.onnx", d);
+    if (stat(p, &st) == 0 && st.st_size > 0) return (long)st.st_size;
+    snprintf(p, sizeof(p), "%s/model.int8.onnx.part", d);
+    if (stat(p, &st) == 0) return (long)st.st_size;
+    return 0;
+}
+
+static char *op_asr_models(const char *json_in) {
+    (void)json_in;
+    char act[64];
+    asr_effective_active(act, sizeof(act));
+    static char out[6000];
+    size_t o = 0;
+    o += (size_t)snprintf(out + o, sizeof(out) - o,
+                          "{\"ok\":1,\"active\":\"%s\",\"models\":[", act);
+    for (int i = 0; ASR_CAT[i].name && o + 500 < sizeof(out); i++) {
+        const asr_cat_t *m = &ASR_CAT[i];
+        int inst = asr_installed(m->name);
+        long mb = asr_bytes(m->name) / (1024 * 1024);
+        o += (size_t)snprintf(out + o, sizeof(out) - o,
+            "%s{\"name\":\"%s\",\"title\":\"%s\",\"desc\":\"%s\",\"mb\":%d,"
+            "\"installed\":%d,\"builtin\":%d,\"active\":%d,\"have_mb\":%ld}",
+            i ? "," : "", m->name, m->title, m->desc, m->mb,
+            inst, m->builtin, !strcmp(act, m->name), mb);
+    }
+    snprintf(out + o, sizeof(out) - o, "]}");
+    return strdup(out);
+}
+
+static char *op_asr_model_install(const char *json_in) {
+    char name[64] = {0};
+    jget(json_in, "name", name, sizeof(name));
+    const asr_cat_t *m = asr_find(name);
+    if (!m) return jerr("未知模型名（可选 sense-voice / paraformer-zh / paraformer-zh-small）");
+    if (m->builtin) return jerr("sense-voice 是内置模型，不用下载");
+    if (asr_installed(name))
+        return strdup("{\"ok\":1,\"installed\":1,\"answer\":\"这个模型已经装好了\"}");
+    char d[400], prog[500];
+    asr_install_dir(name, d, sizeof(d));
+    snprintf(prog, sizeof(prog), "%s/.state", d);
+    mkdir(ASR_MODELS, 0777);
+    mkdir(d, 0777);
+    char qd[900], qstate[900];
+    sh_quote(d, qd, sizeof(qd));
+    sh_quote(prog, qstate, sizeof(qstate));
+    char sh[2600];
+    snprintf(sh, sizeof(sh),
+        "( D=%s; R=%s; echo running > %s; : > $D/install.log; "
+        "rm -f $D/model.int8.onnx.part $D/model.int8.onnx.part.aria2; "
+        "if command -v aria2c >/dev/null 2>&1; then "
+        "for B in https://hf-mirror.com https://huggingface.co; do "
+        "aria2c -x8 -s8 -k1M --file-allocation=none --allow-overwrite=true "
+        "--console-log-level=error -d $D -o model.int8.onnx.part "
+        "\"$B/$R/resolve/main/model.int8.onnx\" >> $D/install.log 2>&1 && break; done; "
+        "else "
+        "for B in https://hf-mirror.com https://huggingface.co; do "
+        "curl -fL -C - --connect-timeout 15 --retry 2 "
+        "-o $D/model.int8.onnx.part \"$B/$R/resolve/main/model.int8.onnx\" "
+        ">> $D/install.log 2>&1 && break; done; "
+        "fi; "
+        "[ -s $D/model.int8.onnx.part ] || { echo 'fail 模型下载失败（见 install.log）' > %s; exit 1; }; "
+        "sz=$(stat -c %%s $D/model.int8.onnx.part 2>/dev/null); "
+        "[ \"$sz\" = \"%ld\" ] || { echo \"fail 下载不完整（$sz / %ld 字节），请重新下载\" > %s; rm -f $D/model.int8.onnx.part; exit 1; }; "
+        "if command -v aria2c >/dev/null 2>&1; then "
+        "aria2c -x4 -k1M --file-allocation=none --allow-overwrite=true --console-log-level=error "
+        "-d $D -o tokens.txt \"https://hf-mirror.com/$R/resolve/main/tokens.txt\" "
+        ">> $D/install.log 2>&1 "
+        "|| aria2c -x4 --allow-overwrite=true -d $D -o tokens.txt "
+        "\"https://huggingface.co/$R/resolve/main/tokens.txt\" >> $D/install.log 2>&1; "
+        "else "
+        "curl -fL --connect-timeout 15 -o $D/tokens.txt "
+        "\"https://hf-mirror.com/$R/resolve/main/tokens.txt\" >> $D/install.log 2>&1 "
+        "|| curl -fL --connect-timeout 15 -o $D/tokens.txt "
+        "\"https://huggingface.co/$R/resolve/main/tokens.txt\" >> $D/install.log 2>&1; "
+        "fi; "
+        "tsz=$(stat -c %%s $D/tokens.txt 2>/dev/null); "
+        "[ \"${tsz:-0}\" -gt 10000 ] || { echo 'fail tokens 下载失败（文件太小）' > %s; exit 1; }; "
+        "mv $D/model.int8.onnx.part $D/model.int8.onnx; rm -f $D/model.int8.onnx.part.aria2; echo %s > $D/model_type; "
+        "echo done > %s ) >/dev/null 2>&1 & echo $! > %s/install.pid",
+        qd, m->repo, qstate, qstate,
+        m->bytes, m->bytes, qstate, qstate,
+        strcmp(name, "sense-voice") ? "paraformer" : "sense_voice",
+        qstate, qd);
+    if (system(sh) != 0) return jerr("启动下载失败");
+    char *o = malloc(320);
+    if (!o) return NULL;
+    snprintf(o, 320,
+             "{\"ok\":1,\"started\":1,\"answer\":\"已开始下载 %s（约 %d MB），进度看模型列表\"}",
+             m->title, m->mb);
+    return o;
+}
+
+static char *op_asr_model_status(const char *json_in) {
+    char name[64] = {0};
+    jget(json_in, "name", name, sizeof(name));
+    const asr_cat_t *m = asr_find(name);
+    if (!m) return jerr("未知模型名");
+    char d[400], p[500];
+    asr_model_dir_of(name, d, sizeof(d));
+    int running = 0;
+    snprintf(p, sizeof(p), "%s/install.pid", d);
+    FILE *f = fopen(p, "r");
+    long pid = 0;
+    if (f) { if (fscanf(f, "%ld", &pid) != 1) pid = 0; fclose(f); }
+    if (pid > 0 && kill((pid_t)pid, 0) == 0) running = 1;
+
+    char state[160] = "";
+    snprintf(p, sizeof(p), "%s/.state", d);
+    f = fopen(p, "r");
+    if (f) { if (!fgets(state, sizeof(state), f)) state[0] = 0; fclose(f); }
+    size_t L = strlen(state);
+    while (L > 0 && (state[L - 1] == '\n' || state[L - 1] == '\r')) state[--L] = 0;
+
+    int inst = asr_installed(name);
+    long mb = asr_bytes(name) / (1024 * 1024);
+    char act[64];
+    asr_effective_active(act, sizeof(act));
+    char *o = malloc(800);
+    if (!o) return NULL;
+    snprintf(o, 800,
+        "{\"ok\":1,\"name\":\"%s\",\"running\":%d,\"installed\":%d,\"active\":%d,"
+        "\"mb\":%d,\"have_mb\":%ld,\"state\":\"%s\"}",
+        name, running, inst, !strcmp(act, name), m->mb, mb, state);
+    return o;
+}
+
+static char *op_asr_model_use(const char *json_in) {
+    char name[64] = {0};
+    jget(json_in, "name", name, sizeof(name));
+    const asr_cat_t *m = asr_find(name);
+    if (!m) return jerr("未知模型名");
+    if (!asr_installed(name)) return jerr("这个模型还没下载，先在 LuCI 里点「下载安装」");
+    if (!strcmp(name, "sense-voice") && !asr_install_exists(name)) {
+        /* 老布局 /opt/asr/model：清掉 active 即回退到它 */
+        unlink(ASR_ACTIVE);
+        return strdup("{\"ok\":1,\"active\":\"sense-voice\",\"answer\":\"已切回 SenseVoice（/opt/asr/model）\"}");
+    }
+    FILE *f = fopen(ASR_ACTIVE, "w");
+    if (!f) return jerr("写 /opt/asr/active 失败");
+    fwrite(name, 1, strlen(name), f);
+    fclose(f);
+    char *o = malloc(220);
+    if (!o) return NULL;
+    snprintf(o, 220, "{\"ok\":1,\"active\":\"%s\",\"answer\":\"已切换识别模型为 %s\"}", name, name);
+    return o;
+}
+
+static char *op_asr_model_remove(const char *json_in) {
+    char name[64] = {0};
+    jget(json_in, "name", name, sizeof(name));
+    const asr_cat_t *m = asr_find(name);
+    if (!m) return jerr("未知模型名");
+    char act[64];
+    asr_active_name(act, sizeof(act));
+    int legacy_only = !strcmp(name, "sense-voice") && !asr_install_exists(name) && asr_legacy_exists();
+    if (!legacy_only && !strcmp(act, name))
+        return jerr("这是当前正在用的模型，先切到别的模型再卸载");
+    char p[500];
+    const char *files[] = {"/model.int8.onnx", "/model.int8.onnx.part", "/tokens.txt",
+                           "/model_type", "/install.log", "/install.pid", "/.state", NULL};
+    if (asr_install_exists(name)) {
+        char d[400];
+        asr_install_dir(name, d, sizeof(d));
+        for (int i = 0; files[i]; i++) {
+            snprintf(p, sizeof(p), "%s%s", d, files[i]);
+            unlink(p);
+        }
+        rmdir(d);
+    } else if (!strcmp(name, "sense-voice") && asr_legacy_exists()) {
+        unlink(ASR_ACTIVE);
+        for (int i = 0; files[i]; i++) {
+            snprintf(p, sizeof(p), "%s%s", ASR_MODEL_DIR, files[i]);
+            unlink(p);
+        }
+        rmdir(ASR_MODEL_DIR);
+    } else {
+        return jerr("这个模型没有下载，不用卸载");
+    }
+    char *o = malloc(160);
+    if (!o) return NULL;
+    snprintf(o, 160, "{\"ok\":1,\"answer\":\"已删除 %s\"}", name);
+    return o;
+}
+
+static char *op_minutes_cancel(const char *json_in) {
+    char latest[760];
+    snprintf(latest, sizeof(latest), WORK_DIR "/gen/minutes.latest");
+    FILE *lf = fopen(latest, "r");
+    if (!lf) return jerr("没有正在跑的会议记录");
+    char job[700] = {0};
+    if (!fgets(job, sizeof(job), lf)) job[0] = 0;
+    fclose(lf);
+    size_t jl = strlen(job);
+    while (jl > 0 && (job[jl - 1] == '\n' || job[jl - 1] == '\r')) job[--jl] = 0;
+    char pidf[760];
+    snprintf(pidf, sizeof(pidf), "%s/pid", job);
+    FILE *k = fopen(pidf, "r");
+    long pid = 0;
+    if (k) { if (fscanf(k, "%ld", &pid) != 1) pid = 0; fclose(k); }
+    char paused[760];
+    snprintf(paused, sizeof(paused), "%s/paused", job);
+    int had_paused = (access(paused, F_OK) == 0);
+    if (pid > 0) kill((pid_t)pid, SIGTERM);
+    sleep(1);
+    char progf[760];
+    snprintf(progf, sizeof(progf), "%s/progress", job);
+    FILE *pf = fopen(progf, "w");
+    if (pf) { fputs("fail|任务已取消", pf); fclose(pf); }
+    if (had_paused) {
+        /* 任务停过 llama：取消后要把它拉回来（trap 可能没来得及跑） */
+        system("/etc/init.d/llama start >/dev/null 2>&1");
+        unlink(paused);
+    }
+    (void)json_in;
+    return strdup("{\"ok\":1,\"answer\":\"已结束当前会议记录任务\"}");
+}
 
 /* ---------- 符号 → 中文（三个 TTS 模型都是词典/音素表驱动，
  * 遇到 % ℃ $ 这类符号直接丢掉，所以"30%"会念成"30"）----------
@@ -856,6 +1676,16 @@ static char *run(const char *json_in) {
     if (!strcmp(op, "model_install") || !strcmp(op, "install_model")) return op_model_install(json_in);
     if (!strcmp(op, "model_status"))                          return op_model_status(json_in);
     if (!strcmp(op, "model_remove") || !strcmp(op, "uninstall_model")) return op_model_remove(json_in);
+    if (!strcmp(op, "minutes") || !strcmp(op, "meeting") || !strcmp(op, "会议记录"))
+        return op_minutes(json_in);
+    if (!strcmp(op, "minutes_status")) return op_minutes_status(json_in);
+    if (!strcmp(op, "minutes_read")) return op_minutes_read(json_in);
+    if (!strcmp(op, "asr_models")) return op_asr_models(json_in);
+    if (!strcmp(op, "asr_model_install")) return op_asr_model_install(json_in);
+    if (!strcmp(op, "asr_model_status")) return op_asr_model_status(json_in);
+    if (!strcmp(op, "asr_model_use")) return op_asr_model_use(json_in);
+    if (!strcmp(op, "asr_model_remove")) return op_asr_model_remove(json_in);
+    if (!strcmp(op, "minutes_cancel")) return op_minutes_cancel(json_in);
     if (!strcmp(op, "probe")) {
         int has = (access(TTS_BIN, X_OK) == 0);
         char *o = malloc(400);
@@ -877,8 +1707,14 @@ static plugin_desc_t desc = {
     "文字转语音（离线中文 TTS，纯 CPU）：文本 → MP3，气泡里可直接播放/下载。"
     "适合给回答配音、做语音播报、给视频配旁白。首次调用约 22 秒（加载 26MB 模型），同文本会命中缓存。"
     "模型按需装：op=models 列已装情况，op=model_install 下载安装"
-    "（name=zh-en 中英双语 / kokoro 男声，或 name=custom + url=压缩包直链 装 GitHub 上的第三方模型包），"
-    "op=model_status 看下载进度，op=model_remove 卸载回收空间；matcha 是内置的不能删。",
+    "（name=zh-en 中英双语 / kokoro 男声，或 name=custom + url=压缩包直链 装第三方模型包；"
+    "GitHub 慢会自动换加速源，网络实在不行可先把包传到 /tmp 再用 url=file:///tmp/x.tar.bz2），"
+    "op=model_status 看进度（失败会报原因），op=model_remove 卸载回收空间；matcha 是内置的不能删。"
+    "会议记录：op=minutes（path=录音文件）→ 后台按 25 秒分段转写并调大模型整理纪要，"
+    "op=minutes_status 看进度/预览，op=minutes_cancel 结束任务；"
+    "识别模型管理：op=asr_models 列可选模型（sense-voice 多语种 228MB / paraformer-zh 中文高精度 227MB / "
+    "paraformer-zh-small 中文轻量 82MB），op=asr_model_install name=... 下载，op=asr_model_status 看进度，"
+    "op=asr_model_use 切换当前模型，op=asr_model_remove 卸载；语音转写支持 lang=zh 与 denoise=1；",
     "{\"op\":\"tts\",\"text\":\"要念的中文\",\"speed\":1.0,\"bitrate\":\"64k\"}"
     " 或 {\"op\":\"tts\",\"path\":\"/tmp/正文.txt\"}；op=probe 看是否已安装；"
     "{\"op\":\"model_install\",\"name\":\"kokoro\"} 或 "

@@ -60,7 +60,7 @@ plugins/      14 个 .so
 | `math` | 数学：算式 / 方程 / 方程组 / 统计 / 数论 / 行程 / 鸡兔 / 工程 |
 | `curl` | 解析 DevTools「Copy as cURL」直接发请求，响应按 JSON/HTML/二进制分类落盘 |
 | `jq` | 本地 JSON：probe 探测结构 / get 分批取值 / table 导表格+CSV（多层包裹自动找数组；行内子数组、包裹层平级数组各导一个 CSV）/ query 自定义表达式 |
-| `doc` | 文档读写：PDF/Word/Excel/PPT → 文本；生成 docx/xlsx/pptx/pdf |
+| `doc` | 文档读写：PDF/Word/Excel/PPT → 文本；生成 docx/xlsx/pptx/pdf（pptx 四种风格） |
 | `sys` | 文件与系统：sysinfo / shell / list / du / grep / read / write / http_get |
 | `net` | 网络诊断：ip / route / dns / arp / ping / port / trace / wifi |
 | `owrt` | OpenWrt 配置：uci_* / iwinfo / iw / service / logread |
@@ -133,6 +133,20 @@ login      {"op":"login","url":"...","steps":[{act:fill,i:0,value:..},{act:click
 cookie     {"op":"cookie","url":"..."}        直接导出 cookie
 shot       {"op":"shot","url":"...","path":"/tmp/a.png"}
 ```
+
+#### 点不动的时候：用 CSS/XPath，或者看它给的候选清单
+
+`click` / `fill` 除了 `text`，还支持 `sel`（CSS）和 `xpath`，**都会跨 frame 搜**
+（门户的菜单常在 `<iframe name="mainFrame">` 里）。审查元素里能看到的稳定属性最可靠：
+
+```
+{"act":"click","sel":"a[rel='Org_3']"}
+{"act":"click","xpath":"//a[normalize-space(.)='操作台']"}
+{"act":"fill","sel":"input[name='password']","value":"密码"}
+```
+按文字点失败时，那一步会带 `candidates`：每层 frame 里文字相近的元素（tag/text/class/id/是否可见），
+一个字都对不上时给 `candidates_sample`（页面上现有的几条文字）；同时存一张 `stepN_fail` 截图。
+点了会弹出白色空窗口的站点：`blank_window:true`，会自动切回原窗口继续，不会在 about:blank 上瞎点。
 
 #### login 的等待参数（页面慢就调它）
 
@@ -565,7 +579,7 @@ autologin 默认 `ocr=true`，失败会**自己重试**：每轮重新加载页�
 → 重新识别 → 重填 → 重提交，最多 `tries` 轮（默认 3），每轮结果都记在 `history` 里。
 识别不出来 / 都失败才把证据交给调用方，`ocr=0` 可以关掉自动识别。
 
-**只用板上的 ppocr**（`/usr/bin/ppocr`，rk356x-npu-ocr 包提供的 PP-OCRv4，
+**只用板上的 ppocr**（`/usr/bin/ppocr`，rk35xx-npu-ocr 包提供的 PP-OCRv4，
 RKNN 模型走 NPU，0.7 秒一张，不占 CPU）。tesseract 已经不用了：它慢
 （CPU 上 1-2 秒）而且对验证码只有 50%。ppocr 不在就直接报"识别不可用"，
 不做静默降级。
@@ -726,7 +740,7 @@ curl "http://<板子>/cgi-bin/agent?env=1"   # 看 disabled 字段
 
 环境面板把这些显示在"专用库"分组里（jq / curl / ppocr / sympy / midiutil /
 pypdf / docx / openpyxl / pptx）。`ppocr` 是 `/usr/bin/ppocr`
-（rk356x-npu-ocr 包），在不在都能正确显示。
+（rk35xx-npu-ocr 包），在不在都能正确显示。
 
 ## 改内嵌脚本
 
@@ -787,6 +801,132 @@ EOF
 
 加 PPT 版式、改 Excel 样式都在这一步做——`python-pptx` / `openpyxl`
 的排版能力用 C 重写不值得。
+
+### PPT 四种风格（pptx）
+
+`do_pptx` 按 `style` 选版式和配色，不传默认 `project`，中文风格名也认：
+
+| style | 中文 | 版式 | 主题 |
+|---|---|---|---|
+| `project` | 项目介绍 | cover / agenda / bullets / two_col / data / table / timeline / team / quote / closing | 商务深蓝、科技青、暖橙、墨紫、暗夜 |
+| `tutorial` | 教程 | tut_cover / objectives / steps / code / tip / checklist / tut_closing | 讲堂青、讲义橙、极客石墨 |
+| `art` | 艺术 | art_cover / statement / art_list / hero / gallery / split / art_quote / art_closing | 午夜霓虹、赤陶、水墨、鸢尾 |
+| `report` | 业务报告 | rep_cover / rep_summary / rep_kpi / rep_chart / table / rep_findings / rep_points / rep_closing | 财报深蓝、咨询石墨、数据青 |
+
+- 入口：`{"op":"pptx","style":"tutorial","slides":[...]}` 或 `markdown`。
+- `markdown` 通道认 `# 页标题`、`- 要点`、`1. 步骤`、`> 提示/警告`、围栏代码块（进 code 页）。
+- 业务报告的 markdown 里，「关键指标」页按 `指标名：数值（同比）` 写会转成 KPI 卡；「趋势」页按 `季度：数值` 写会转成柱状图。重复的指标页会合并，单位混用（亿/万/千）自动换算成「万」并标在纵轴上。
+- 每种风格结尾没有收尾页时自动补一页（项目/艺术「谢谢」、教程「动手练一遍」、报告「下一步」）。
+- `_guess_layout` 按 style 选版式：教程认 code/checklist/「注意」，艺术按字数走大字页或大序号列表。
+- agent 的 PPT 直连（`try_write_doc`）从任务词判断风格，并把 `style` 一起交给 doc。
+- 字号用 `_fit()` 按框宽高自动收缩，长标题不会压到装饰元素上。
+- 背景母题 7 种（circle / rings / diag / dots / bars / tri / grid），按内容种子轮换，`deco` 字段可强制指定；封面与内容页用同一母题的不同尺度。
+- 业务报告的图表走 python-pptx 原生 chart（bar/line/pie），板上缺 XlsxWriter 时退回几何柱状图。
+
+## 会议记录（语音转写 → 纪要）
+
+手机在会议室录音（16kbps opus 约 7MB/小时），上传后由 voice 插件后台跑：
+
+```
+音频 → ffmpeg 16k 单声道 → 每 25 秒切一段 → asr_sherpa（sherpa-onnx sense-voice）
+     → transcript.md（【mm:ss】时间戳）
+     → meeting_minutes.py（3B 分段总结/合并）→ minutes.md + minutes.docx
+```
+
+接口：`voice` 的 `op=minutes`（path=音频）、`op=minutes_status`（阶段/段数/预览）、`op=minutes_cancel`。
+网页入口：设置 → 语音模型 → 会议记录（可上传；https/localhost 下也能直接录音）。
+音频上传（mp3/m4a/wav/webm）不再自动转写，而是像图片一样出动作卡片：
+「转成文字 / 中文优先 / 降噪后识别 / 会议纪要」，点一下直接执行（Agent 模式自动发送）。
+`agent.c` 的 op→插件表里必须保留 minutes / minutes_status / minutes_cancel → voice，
+否则整段 JSON 会退给模型猜，路径里的 `.mp3` 会命中 music 关键词，最后跑成 MIDI。
+
+### 板上需要 /opt/asr
+
+```
+/opt/asr/asr_sherpa            自编 aarch64 glibc 程序（dlopen sherpa C API）
+/opt/asr/model/model.int8.onnx sense-voice 中英日韩粤 int8（约 228MB）
+/opt/asr/model/tokens.txt
+/opt/asr/lib/                  -> /opt/tts-rk3566/lib（libsherpa-onnx-c-api + onnxruntime）
+```
+
+- 源码 `src/tools/asr_sherpa.c`；头文件用 sherpa-onnx **v2.0.3** 的 `sherpa-onnx/c-api/c-api.h`
+  （板上 lib 是 2.0.3，用 1.12 的头会段错误，结构体布局不同）。
+- 编译 `aarch64-linux-gnu-gcc -O2 -I. asr_sherpa.c -o asr_sherpa -ldl`；板载 glibc 同为 2.35。
+- 运行 `env LD_LIBRARY_PATH=/opt/glibc:/opt/asr/lib /opt/glibc/ld-linux-aarch64.so.1 /opt/asr/asr_sherpa /opt/asr/model x.wav`
+- 模型来自 HuggingFace `csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17`。
+- 模型加载约 10 秒；多文件一次调用只加载一次，会议转写就是一个进程跑完所有分段。
+- **超过 32 秒的音频必须切片**：sense-voice 是非流式模型，整段喂进去只出前 ~25 秒文字
+  （实测 3 分钟录音只转出 4 句）。同步 `op=asr` 自动按 25 秒切片，minutes 按 25 秒切片。
+- 转写前统一做 `loudnorm=I=-16` 音量归一（失败再退回原样解码）：手机远场录音音量很低，
+  不归一化经常整段识别成空。
+- 上传失败**不删文件**：cgi 会把 `path` 一起返回，方便换分段重试或人工排查。
+- 识别参数：`lang=zh/en/ja/ko/yue` 可强制语种（默认自动）；`denoise=1` 额外做 `afftdn=nf=-25` 降噪。
+  默认预处理是 `loudnorm=I=-16 + highpass=80`。
+- 上游是预训练模型，**不需要自己训练**；准确率不够优先换更大的中文模型（如 paraformer-zh），
+  其次才是语言提示 / 降噪 / 更短分段。当前 sense-voice int8 对 4G CPU 板是速度与精度的折中。
+
+### 内存与 llama-server
+
+- 转写前先读 `/proc/meminfo` 的 MemAvailable：低于 900MB 就先 `sync; echo 3 > /proc/sys/vm/drop_caches`
+  回收 page cache；回收后仍不够就**直接报“内存不足：可用 X MB”**，不偷偷杀 llama。
+- 确实需要腾内存时显式传 `pause_llm=1`：任务在转写期间 `/etc/init.d/llama stop`，
+  转完 `start` 并等 `/health` 200 再整理纪要（trap 保证异常也会拉回来）。
+- 模型刚拉起时 `/v1` 会 503，meeting_minutes.py 会等 `/health` 200 并重试 5 次。
+- 前端气泡会每 4 秒调 `op=minutes_read` 读增量转写，边转边贴字；完成后附纪要全文和下载链接。
+
+### 内存策略（按总内存自动决定，4G/8G 都适用）
+
+- 先回收 page cache，再看 `MemTotal` / `MemAvailable`
+- 长录音（>10 分钟）想开 2 路 ASR：
+  - 总内存 < 6GB（4G 板）：转写期间停 llama，否则 3B + 双路 ASR 必 OOM
+  - 总内存 ≥ 6GB（jp_tv 8G 等）：3B(≈3.3G) + 双路 ASR(≈1.4G) + 服务仍有余量，**不停 llama**，
+    ASR 和模型同时在线，转完直接整理纪要，省掉重启/加载时间
+  - 可用内存仍低于 `workers*700MB + 300MB` 时自动降级为暂停 llama
+- 显式 `pause_llm=1` 可强制暂停；`pause_llm=0` 不会覆盖自动判断（内存不够仍会暂停，避免 OOM）
+- `minutes_status` 返回 `mem_mb` / `mem_total_mb`，页面显示“可用 / 总”
+- 取消任务（minutes_cancel）：脚本 trap EXIT/TERM 停 worker；若之前停过 llama（有 `$D/paused` 标记），
+  取消后自动 `/etc/init.d/llama start`
+
+### 长录音（1~3 小时）
+
+- 上传：音频 >6MB 走分片（4MB/片，原始字节 POST `?upload=1&raw=1&name=&offset=`），不再受 24MB base64 限制
+- 分段：25 秒/段。paraformer 这类非流式模型对 25 秒能完整覆盖；sense-voice 超过约 25 秒会丢内容，
+  所以不能更长。更短没有收益（边界切词更多、段数更多），准确率主要取决于模型而不是 25 秒这个长度
+- 转写：>10 分钟自动停 llama（3B 常驻 3.3GB，和 ASR 抢内存），
+  `minutes_run.sh` 起 2 个 asr_sherpa（各 2 线程）并行转，按段号顺序合并，边转边写 transcript
+- 空间：任务开始前按 64KB/s 估算 /tmp 需求（2 小时约 600MB），不够直接报错，不会跑一半炸
+- 纪要：转写完成后自动重启 llama 并等 /health，再按 2400 字分段 map、最终汇总；
+  2 小时录音的纪要约 15~25 分钟（3B 在 RK3566 上约 3.5 t/s）
+- 进度：`minutes_status` 的 asr x/y 会实时涨；气泡/会议卡片每 4 秒拉增量文字
+
+### 识别模型管理（按需下载）
+
+两个入口同源（都走 `voice` 插件的 asr_model_* ops）：
+- LuCI：服务 → Llama → 语音设置（`luasrc/model/cbi/llama/voice.lua`）里的「语音识别模型」
+- 独立页：`/llama.htm` → 设置 → 语音模型 → 语音识别模型（LuCI 的聊天页 iframe 也内嵌这个页面）
+
+模型都很大，不在包里预置；页面「设置 → 语音模型 → 语音识别模型」列出、下载、切换、卸载：
+
+| 模型 | 大小 | 特点 |
+| --- | --- | --- |
+| sense-voice | 228MB | 中/英/日/韩/粤，速度中等；需下载 |
+| paraformer-zh | 227MB | 中文准确率更高、带标点/数字规整，速度略慢 |
+| paraformer-zh-small | 82MB | 中文轻量，速度快一倍，准确率略低，适合长时间转写 |
+
+- 存储：`/opt/asr/models/<name>/{model.int8.onnx,tokens.txt,model_type}`；当前模型写在 `/opt/asr/active`
+- 出厂不预置模型；三个模型都下载到 `/opt/asr/models/<name>`。旧布局 `/opt/asr/model` 仍兼容（算作 sense-voice 已装，可卸载回收）
+- 切换立即生效（所有 asr / minutes 入口都读 active），不用重启
+- 下载优先用 `aria2c -x8`（8 连接，实测 10MB/s；单连接 curl 会被限到几百 KB/s），
+  没有 aria2c 时退回 curl；先删旧 `.part/.aria2` 再下，下完按目录里的**精确字节数**校验，
+  不对就报“下载不完整”并删掉半截文件（曾出现 248MB 的坏 paraformer 模型，ONNX 解析失败）
+- 接口：`op=asr_models` / `asr_model_install` / `asr_model_status` / `asr_model_use` / `asr_model_remove`
+- `asr_sherpa` 读模型目录里的 `model_type`（`sense_voice` 或 `paraformer`）决定加载方式
+
+### 速度（RK3566，4×A53）
+
+- ASR：45 秒音频约 9 秒（含加载），1 小时会议约 12 分钟转写。
+- 纪要：3B 约 3 token/s；≤3000 字的短会议一次出纪要约 2 分钟，长会议按 2400 字段落 map-reduce。
+- 全程后台跑，页面轮询 `minutes_status` 显示「转写 x/y 段 / 正在整理纪要」，可随时取消。
 
 ## 几个关键设计
 

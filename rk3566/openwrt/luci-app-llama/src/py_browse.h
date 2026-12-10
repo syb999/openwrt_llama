@@ -37,7 +37,7 @@
     "\n" \
     "# 脚本版本：每个结果里都带出去（\"ver\" 字段）。装没装上新版一眼就能看出来，\n" \
     "# 不用再猜\"到底跑的是哪份脚本\"。\n" \
-    "SCRIPT_VER = \"2026-12-03.h frameset\"\n" \
+    "SCRIPT_VER = \"2026-12-03.i sel-diag\"\n" \
     "\n" \
     "# 反自动化检测：webdriver 标记、空 plugins、空 languages、chrome.runtime\n" \
     "STEALTH_JS = r\"\"\"\n" \
@@ -680,6 +680,9 @@
     "    return got\n" \
     "\n" \
     "\n" \
+    "IGNORE_WINDOWS = set()      # 判定为\"白窗口/没用的弹窗\"的句柄，后面的检测要跳过它们\n" \
+    "\n" \
+    "\n" \
     "def _new_window_after(drv, before):\n" \
     "    \"\"\"点完元素后有没有新开标签页/窗口（window.open / target=_blank）。\n" \
     "    有就切过去 —— 不切的话后面所有操作和 final_url 都还停在旧页面上，\n" \
@@ -690,7 +693,7 @@
     "        return None\n" \
     "    if len(now) <= len(before or []):\n" \
     "        return None\n" \
-    "    new = [h for h in now if h not in (before or [])]\n" \
+    "    new = [h for h in now if h not in (before or []) and h not in IGNORE_WINDOWS]\n" \
     "    if not new:\n" \
     "        return None\n" \
     "    try:\n" \
@@ -858,6 +861,23 @@
     "            except Exception:\n" \
     "                pass\n" \
     "            _settle_page(drv, 10.0)\n" \
+    "            _u, _n = _doc_state(drv)\n" \
+    "            if (not _u) or _u.startswith(\"about:\") or _n == 0:\n" \
+    "                # 站点先开个空白窗口再往里写内容（或被安全策略拦成白页）：\n" \
+    "                # 多等一会儿；还是白的就切回原窗口，别在空白页上继续点\n" \
+    "                _settle_page(drv, 8.0)\n" \
+    "                _u, _n = _doc_state(drv)\n" \
+    "            if ((not _u) or _u.startswith(\"about:\") or _n == 0) and wh0:\n" \
+    "                try:\n" \
+    "                    IGNORE_WINDOWS.add(drv.current_window_handle)\n" \
+    "                except Exception:\n" \
+    "                    pass\n" \
+    "                try:\n" \
+    "                    drv.switch_to.window(wh0[-1])\n" \
+    "                except Exception:\n" \
+    "                    pass\n" \
+    "                return {\"new_window\": False, \"changed\": False, \"blank_window\": True,\n" \
+    "                        \"frame\": None, \"navigated\": False}\n" \
     "            return {\"new_window\": True, \"changed\": True, \"frame\": None, \"navigated\": False}\n" \
     "        try:\n" \
     "            url1 = drv.current_url\n" \
@@ -1477,7 +1497,26 @@
     "                continue\n" \
     "            if act == \"fill\":\n" \
     "                # i 是 probe 给的下标；也可以给 field（按 placeholder/name/id 片段找），\n" \
-    "                # 手写 steps 时不用先记下标\n" \
+    "                # 或直接给 sel（CSS）—— 手写 steps 时不用先记下标\n" \
+    "                if st.get(\"sel\") or st.get(\"css\"):\n" \
+    "                    from selenium.webdriver.common.action_chains import ActionChains as _AC\n" \
+    "                    _e = _find_by_selector(drv, st.get(\"sel\") or st.get(\"css\"), st.get(\"xpath\") or \"\")\n" \
+    "                    if _e is None:\n" \
+    "                        done.append({\"act\": \"fill\", \"sel\": st.get(\"sel\"),\n" \
+    "                                     \"ok\": False, \"error\": \"找不到元素\"})\n" \
+    "                    else:\n" \
+    "                        try:\n" \
+    "                            drv.execute_script(\n" \
+    "                                \"var e=arguments[0]; if(e.isContentEditable) e.textContent='';\"\n" \
+    "                                \" else e.value='';\", _e)\n" \
+    "                            _AC(drv).send_keys_to_element(_e, st.get(\"value\", \"\")).perform()\n" \
+    "                            _got = _e.get_attribute(\"value\") or \"\"\n" \
+    "                            done.append({\"act\": \"fill\", \"sel\": st.get(\"sel\"),\n" \
+    "                                         \"ok\": _got == st.get(\"value\", \"\"), \"got\": _got[:20]})\n" \
+    "                        except Exception as _ex:\n" \
+    "                            done.append({\"act\": \"fill\", \"sel\": st.get(\"sel\"), \"ok\": False,\n" \
+    "                                         \"error\": str(_ex).splitlines()[0][:80]})\n" \
+    "                    continue\n" \
     "                if st.get(\"i\") is not None:\n" \
     "                    fi = int(st.get(\"i\"))\n" \
     "                else:\n" \
@@ -1502,7 +1541,16 @@
     "                _sig0 = _frame_sigs(drv)      # 每个 frame 的指纹（frameset 门户要看这个）\n" \
     "                _ready = float(st.get(\"wait_ready\", req.get(\"wait_ready\", 12.0)))\n" \
     "                LAST_HIT.clear()\n" \
-    "                if st.get(\"text\"):\n" \
+    "                _sel = st.get(\"sel\") or st.get(\"css\") or \"\"\n" \
+    "                _xp = st.get(\"xpath\") or \"\"\n" \
+    "                if _sel or _xp:\n" \
+    "                    # 审查元素里能看到的稳定属性（id/class/rel）直接用，跨 frame 搜\n" \
+    "                    hop = _click_selector_anywhere(drv, _sel, _xp)\n" \
+    "                    done.append({\"act\": \"click\", \"sel\": _sel or _xp,\n" \
+    "                                 \"ok\": hop is not None})\n" \
+    "                    if isinstance(hop, tuple) and hop:\n" \
+    "                        done[-1][\"frame\"] = list(hop)\n" \
+    "                elif st.get(\"text\"):\n" \
     "                    # 按文字点（含 frame 里的菜单）：返回 \"\" / frame 路径 / None\n" \
     "                    hop = _click_text_anywhere(drv, st.get(\"text\"))\n" \
     "                    done.append({\"act\": \"click\", \"text\": st.get(\"text\"),\n" \
@@ -1522,19 +1570,33 @@
     "                # 点完到底发生了什么：新窗口 / 顶层跳转 / 某层 frame 换页 / 没动\n" \
     "                _res = _after_click(drv, _wh0, _url0, _sig0,\n" \
     "                                    st.get(\"wait_for\") or \"\", _ready)\n" \
-    "                for _k in (\"new_window\", \"navigated\", \"frame\"):\n" \
+    "                for _k in (\"new_window\", \"navigated\", \"frame\", \"blank_window\"):\n" \
     "                    if _res.get(_k):\n" \
     "                        done[-1][_k] = _res[_k]\n" \
+    "                if not done[-1].get(\"ok\"):\n" \
+    "                    # 没点到：把每层 frame 里文字相近的元素列出来，直接能看出为什么没点到\n" \
+    "                    _q = st.get(\"text\") or \"\"\n" \
+    "                    if _q:\n" \
+    "                        try:\n" \
+    "                            _cand = _text_candidates(drv, _q)\n" \
+    "                            if not _cand:\n" \
+    "                                # 一个字都不像：给几条页面上现有的文字，便于判断\n" \
+    "                                _cand = _text_candidates(drv, \"\")\n" \
+    "                                if _cand:\n" \
+    "                                    done[-1][\"candidates_sample\"] = True\n" \
+    "                            if _cand:\n" \
+    "                                done[-1][\"candidates\"] = _cand\n" \
+    "                        except Exception:\n" \
+    "                            pass\n" \
+    "                    try:\n" \
+    "                        _s = _shot(drv, \"step%d_fail\" % len(done))\n" \
+    "                        if _s:\n" \
+    "                            done[-1][\"shot\"] = _s\n" \
+    "                    except Exception:\n" \
+    "                        pass\n" \
     "                if not _res.get(\"changed\"):\n" \
     "                    # 什么都没变：可能是延迟 pop 的新窗口（下一步前再等），也可能是点空了\n" \
     "                    pending = (_wh0, 6.0)\n" \
-    "                    if not done[-1].get(\"ok\"):\n" \
-    "                        try:\n" \
-    "                            _s = _shot(drv, \"step%d_fail\" % len(done))\n" \
-    "                            if _s:\n" \
-    "                                done[-1][\"shot\"] = _s\n" \
-    "                        except Exception:\n" \
-    "                            pass\n" \
     "                try:\n" \
     "                    done[-1][\"url\"] = drv.current_url\n" \
     "                except Exception:\n" \
@@ -2671,6 +2733,184 @@
     "    return res\n" \
     "\n" \
     "\n" \
+    "JS_FIND_KEY = r\"\"\"\n" \
+    "return (() => {\n" \
+    "  const key = arguments[0] || '';\n" \
+    "  const out = [];\n" \
+    "  document.querySelectorAll('a,div,span,li,button,td,p,i,em,label,input').forEach(el => {\n" \
+    "    let t = '';\n" \
+    "    try {\n" \
+    "      t = (el.tagName === 'INPUT' ? (el.value || el.placeholder || '') : (el.innerText || ''));\n" \
+    "    } catch (e) { return; }\n" \
+    "    t = (t + '').replace(/[\\s\\u3000]+/g, '');\n" \
+    "    if (!t || t.length > 30) return;\n" \
+    "    if (key && t.indexOf(key) < 0) return;\n" \
+    "    let r = null;\n" \
+    "    try { r = el.getBoundingClientRect(); } catch (e) {}\n" \
+    "    out.push({text: t.slice(0, 24), tag: (el.tagName || '') + '',\n" \
+    "              cls: (((el.className && el.className.baseVal !== undefined)\n" \
+    "                     ? el.className.baseVal : el.className) + '').slice(0, 30),\n" \
+    "              id: (el.id || '') + '',\n" \
+    "              vis: !!(r && r.width > 1 && r.height > 1)});\n" \
+    "  });\n" \
+    "  return out.slice(0, 8);\n" \
+    "})()\n" \
+    "\"\"\"\n" \
+    "\n" \
+    "\n" \
+    "def _doc_state(drv):\n" \
+    "    \"\"\"当前文档 (url, 可见文字长度)。白屏时 url 常是 about:blank 或文字长度为 0。\"\"\"\n" \
+    "    try:\n" \
+    "        st = drv.execute_script(\n" \
+    "            \"return [location.href, (document.body ? (document.body.innerText || '').length : 0)];\")\n" \
+    "        return (st[0] or \"\", int(st[1] or 0))\n" \
+    "    except Exception:\n" \
+    "        return (\"\", 0)\n" \
+    "\n" \
+    "\n" \
+    "def _find_by_selector(drv, sel=\"\", xpath=\"\"):\n" \
+    "    \"\"\"当前文档里按 CSS / XPath 找第一个可见元素。\"\"\"\n" \
+    "    from selenium.webdriver.common.by import By\n" \
+    "    els = []\n" \
+    "    try:\n" \
+    "        if xpath:\n" \
+    "            els = drv.find_elements(By.XPATH, xpath)\n" \
+    "        elif sel:\n" \
+    "            els = drv.find_elements(By.CSS_SELECTOR, sel)\n" \
+    "    except Exception:\n" \
+    "        return None\n" \
+    "    for el in els:\n" \
+    "        try:\n" \
+    "            if el.is_displayed():\n" \
+    "                return el\n" \
+    "        except Exception:\n" \
+    "            continue\n" \
+    "    return els[0] if els else None\n" \
+    "\n" \
+    "\n" \
+    "def _click_el(drv, el):\n" \
+    "    \"\"\"真实鼠标点这个元素，不行再 JS click。\"\"\"\n" \
+    "    from selenium.webdriver.common.action_chains import ActionChains\n" \
+    "    try:\n" \
+    "        ActionChains(drv).move_to_element(el).click().perform()\n" \
+    "        time.sleep(0.15)\n" \
+    "        _drain_alerts(drv)\n" \
+    "        return True\n" \
+    "    except Exception:\n" \
+    "        pass\n" \
+    "    try:\n" \
+    "        drv.execute_script(\"arguments[0].click();\", el)\n" \
+    "        time.sleep(0.15)\n" \
+    "        _drain_alerts(drv)\n" \
+    "        return True\n" \
+    "    except Exception:\n" \
+    "        return False\n" \
+    "\n" \
+    "\n" \
+    "def _click_selector_anywhere(drv, sel=\"\", xpath=\"\"):\n" \
+    "    \"\"\"按 CSS/XPath 点元素，**跨 frame 搜**（主文档找不到就逐层进去）。\n" \
+    "\n" \
+    "    为什么需要它：审查元素里能直接看到 `rel=\"Org_3\"` 这种稳定属性，\n" \
+    "    比\"按文字找\"可靠；而门户的菜单又常常在 iframe（name=mainFrame）里，\n" \
+    "    只查主文档必然找不到。返回 \"\" / frame 路径 / None。\n" \
+    "    \"\"\"\n" \
+    "    if not sel and not xpath:\n" \
+    "        return None\n" \
+    "    el = _find_by_selector(drv, sel, xpath)\n" \
+    "    if el is not None and _click_el(drv, el):\n" \
+    "        return \"\"\n" \
+    "    try:\n" \
+    "        drv.switch_to.default_content()\n" \
+    "    except Exception:\n" \
+    "        return None\n" \
+    "    el = _find_by_selector(drv, sel, xpath)\n" \
+    "    if el is not None and _click_el(drv, el):\n" \
+    "        return \"\"\n" \
+    "\n" \
+    "    def walk(path, left):\n" \
+    "        n = len(_frames(drv))\n" \
+    "        for idx in range(n):\n" \
+    "            try:\n" \
+    "                frames = _frames(drv)\n" \
+    "                if idx >= len(frames):\n" \
+    "                    break\n" \
+    "                drv.switch_to.frame(frames[idx])\n" \
+    "            except Exception:\n" \
+    "                continue\n" \
+    "            e2 = _find_by_selector(drv, sel, xpath)\n" \
+    "            if e2 is not None and _click_el(drv, e2):\n" \
+    "                return path + (idx,)\n" \
+    "            if left > 1:\n" \
+    "                got = walk(path + (idx,), left - 1)\n" \
+    "                if got:\n" \
+    "                    return got\n" \
+    "            try:\n" \
+    "                drv.switch_to.parent_frame()\n" \
+    "            except Exception:\n" \
+    "                try:\n" \
+    "                    drv.switch_to.default_content()\n" \
+    "                except Exception:\n" \
+    "                    pass\n" \
+    "        return None\n" \
+    "\n" \
+    "    return walk((), 2)\n" \
+    "\n" \
+    "\n" \
+    "def _text_candidates(drv, text, depth=2, limit=10):\n" \
+    "    \"\"\"找不到文字时用来解释：每层 frame 里文字相近的元素都列出来。\n" \
+    "\n" \
+    "    现象是\"页面上明明有『操作台』，插件说找不到\" —— 有了这个清单就能看出\n" \
+    "    它在哪个 frame、哪个 class 的容器里，文字是不是被拆成了多段。\n" \
+    "    \"\"\"\n" \
+    "    key = (text or \"\").strip()[:2]\n" \
+    "    out = []\n" \
+    "\n" \
+    "    def walk(path, left):\n" \
+    "        try:\n" \
+    "            got = drv.execute_script(JS_FIND_KEY, key) or []\n" \
+    "        except Exception:\n" \
+    "            got = []\n" \
+    "        if got:\n" \
+    "            try:\n" \
+    "                furl = (drv.execute_script(\"return location.href;\") or \"\")[:80]\n" \
+    "            except Exception:\n" \
+    "                furl = \"\"\n" \
+    "            for c in got:\n" \
+    "                c[\"frame\"] = list(path)\n" \
+    "                c[\"frame_url\"] = furl\n" \
+    "                out.append(c)\n" \
+    "        if left <= 0:\n" \
+    "            return\n" \
+    "        n = len(_frames(drv))\n" \
+    "        for idx in range(n):\n" \
+    "            try:\n" \
+    "                frames = _frames(drv)\n" \
+    "                if idx >= len(frames):\n" \
+    "                    break\n" \
+    "                drv.switch_to.frame(frames[idx])\n" \
+    "            except Exception:\n" \
+    "                continue\n" \
+    "            walk(path + (idx,), left - 1)\n" \
+    "            try:\n" \
+    "                drv.switch_to.parent_frame()\n" \
+    "            except Exception:\n" \
+    "                try:\n" \
+    "                    drv.switch_to.default_content()\n" \
+    "                except Exception:\n" \
+    "                    pass\n" \
+    "\n" \
+    "    try:\n" \
+    "        drv.switch_to.default_content()\n" \
+    "        walk((), depth)\n" \
+    "    except Exception:\n" \
+    "        pass\n" \
+    "    try:\n" \
+    "        drv.switch_to.default_content()\n" \
+    "    except Exception:\n" \
+    "        pass\n" \
+    "    return out[:limit]\n" \
+    "\n" \
+    "\n" \
     "def _collect_requests(drv, limit=12):\n" \
     "    \"\"\"把页面自己发出的请求（含 JS 现算的签名头）收回来。\n" \
     "\n" \
@@ -3179,7 +3419,7 @@
     "    这块板子的 CMA 是启动参数 cma=256M 分的，开机后基本被 GPU/RGA 吃掉，\n" \
     "    跑几次 chrome 就彻底不够了 —— 只有重启能回收。\"\"\"\n" \
     "    if not os.path.exists(\"/usr/bin/ppocr\"):\n" \
-    "        return False, \"板上没装 ppocr（rk356x-npu-ocr 包），验证码识别不可用\"\n" \
+    "        return False, \"板上没装 ppocr（rk35xx-npu-ocr 包），验证码识别不可用\"\n" \
     "    free = _cma_free_kb()\n" \
     "    if free >= 0 and free < NPU_NEED_KB:\n" \
     "        return False, (\"NPU 内存不足：CMA 连续内存只剩 %d KB，ppocr 至少要 %d KB。\"\n" \
@@ -3189,12 +3429,12 @@
     "\n" \
     "\n" \
     "def _ocr_ppocr(path):\n" \
-    "    \"\"\"板上 rk356x-npu-ocr 的 PP-OCRv4（走 NPU，0.7 秒一张）。\n" \
+    "    \"\"\"板上 rk35xx-npu-ocr 的 PP-OCRv4（走 NPU，0.7 秒一张）。\n" \
     "    返回 (识别文本, 错误说明)。\"\"\"\n" \
     "    try:\n" \
     "        r = subprocess.run([\"ppocr\", path], capture_output=True, text=True, timeout=25)\n" \
     "    except FileNotFoundError:\n" \
-    "        return \"\", \"板上没装 ppocr（rk356x-npu-ocr），验证码识别不可用\"\n" \
+    "        return \"\", \"板上没装 ppocr（rk35xx-npu-ocr），验证码识别不可用\"\n" \
     "    except Exception as e:\n" \
     "        return \"\", \"ppocr 执行失败：%s\" % str(e).splitlines()[0][:120]\n" \
     "\n" \

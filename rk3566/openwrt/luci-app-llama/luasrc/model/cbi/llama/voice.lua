@@ -175,18 +175,172 @@ o.cfgvalue = function()
         .. translate("整个过程：下载约 30 秒（视网速），解包（bunzip2）在弱 CPU 上要 1~2 分钟，"
         .. "这一段没有百分比，只显示阶段；装完「下载进度」会变成「已装 xxx MB」。"
         .. "下载走 GitHub；国内慢的话可以先手动放到 /opt/tts-rk3566/<名字>/ 再刷新本页。"
-        .. "语音转文字（sense-voice，229MB）不在这里管理，位于 /opt/asr。")
+        .. "语音转文字用的识别模型在下面「语音识别模型」里单独管理（sense-voice 内置，paraformer 按需下载）。")
 end
 
 
 o = s:option(DummyValue, "_asrnote", translate("语音转文字"))
 o.rawhtml = true
 o.cfgvalue = function()
-    local f = io.open("/opt/asr/model/model.int8.onnx", "r")
+    local act = io.open("/opt/asr/active", "r")
+    local nm = "sense-voice"
+    if act then
+        nm = act:read("*l") or "sense-voice"
+        act:close()
+    end
+    nm = nm:gsub("%s+$", "")
+    if nm == "" then nm = "sense-voice" end
+    local d = (nm == "sense-voice") and "/opt/asr/model" or ("/opt/asr/models/" .. nm)
+    local f = io.open(d .. "/model.int8.onnx", "r")
     local ok = f ~= nil
     if f then f:close() end
-    return ok and '<span style="color:#2a2">已安装 sense-voice（中英日韩粤，229MB）</span>'
-              or '<span style="color:#c22">未安装：把 /opt/asr 部署好即可用</span>'
+    if ok then
+        return string.format('<span style="color:#2a2">当前识别模型：<code>%s</code>（多模型可选，见下方「语音识别模型」）</span>', hesc(nm))
+    end
+    return '<span style="color:#c22">还没下载识别模型：在下方「语音识别模型」里选一个下载，装完设为当前即可用</span>'
+end
+
+
+-- ============ 语音识别模型（ASR） ============
+-- 识别模型都很大（80~230MB），同样按需下载，不进固件。
+-- 全部走 voice 插件的 asr_models / asr_model_install / asr_model_status /
+-- asr_model_use / asr_model_remove，页面只负责展示和发请求。
+local ASR_PKGS = {
+    { name = "paraformer-zh",       label = translate("paraformer-zh 中文高精度（约 227MB，慢一点但更准）") },
+    { name = "paraformer-zh-small", label = translate("paraformer-zh-small 中文轻量（约 82MB，快一倍，准确率略低）") },
+    { name = "sense-voice",         label = translate("sense-voice 内置多语种（切回默认，不用下载）") },
+}
+local asr_sel
+
+s = m:section(NamedSection, "main", "llama", translate("语音识别模型"))
+s.anonymous = false
+s.addremove = false
+
+o = s:option(DummyValue, "_asrlist", translate("可用模型"))
+o.rawhtml = true
+function o.cfgvalue()
+    local t = cgi("plug=voice&op=asr_models")
+    local act = t:match('"active":"([^"]+)"') or "sense-voice"
+    local rows = {}
+    for nm, title, desc, mb, ins, bi, ac, have in t:gmatch(
+        '{"name":"([^"]+)","title":"([^"]+)","desc":"([^"]+)","mb":(%d+),'
+        .. '"installed":(%d),"builtin":(%d),"active":(%d),"have_mb":(%d+)}') do
+        local state
+        if ac == "1" then
+            state = '<span style="color:#2a2;font-weight:600">当前使用</span>'
+        elseif ins == "1" then
+            state = string.format('<span style="color:#2a2">已安装 %s MB</span>', have)
+        else
+            state = '<span style="color:#c22">未安装</span>'
+        end
+        local size = (ins == "1") and string.format("%s MB", have) or string.format("%s MB", mb)
+        rows[#rows + 1] = string.format(
+            '<tr>'
+            .. '<td style="padding:5px 8px;vertical-align:top;white-space:nowrap">'
+            ..   '<b>%s</b><br><code style="font-size:11px">%s</code></td>'
+            .. '<td style="padding:5px 8px;vertical-align:top;line-height:1.5">%s</td>'
+            .. '<td style="padding:5px 8px;vertical-align:top;white-space:nowrap">%s</td>'
+            .. '<td style="padding:5px 8px;vertical-align:top;white-space:nowrap">%s</td>'
+            .. '</tr>',
+            hesc(title), hesc(nm), hesc(desc), hesc(size), state)
+    end
+    if #rows == 0 then
+        return translate("读取失败（voice 插件没装或版本太旧？）")
+    end
+    return '<table style="width:100%;border-collapse:collapse">'
+        .. '<tr><th style="text-align:left;padding:3px 8px">模型</th>'
+        .. '<th style="text-align:left;padding:3px 8px">说明</th>'
+        .. '<th style="text-align:left;padding:3px 8px">大小</th>'
+        .. '<th style="text-align:left;padding:3px 8px">状态</th></tr>'
+        .. table.concat(rows) .. '</table>'
+        .. string.format('<div style="color:#888;font-size:12px;margin-top:4px">当前识别模型：<code>%s</code></div>', hesc(act))
+end
+
+o = s:option(ListValue, "_asrpick", translate("选择模型"))
+for _, it in ipairs(ASR_PKGS) do o:value(it.name, it.label) end
+o.default = "paraformer-zh-small"
+o.cfgvalue = function() return asr_sel or "paraformer-zh-small" end
+o.write = function(self, section, v) asr_sel = v end
+
+b = s:option(Button, "_asrgo", translate("下载安装所选模型"))
+b.inputstyle = "apply"
+function b.write()
+    local nm = asr_sel or "paraformer-zh-small"
+    local r = cgi("plug=voice&op=asr_model_install&name=" .. enc(nm))
+    if r:match('"installed":1') then
+        m.message = translate("这个模型已经装好了") .. "：" .. nm
+    elseif r:match('"ok":1') then
+        m.message = translate("已开始后台下载") .. " " .. nm
+            .. translate("，看下面「识别模型进度」；下完会自动出现在模型列表里")
+    else
+        m.message = translate("启动失败") .. "：" .. (r:match('"error":"(.-)"') or r)
+    end
+end
+
+b = s:option(Button, "_asruse", translate("把所选模型设为当前"))
+b.inputstyle = "apply"
+function b.write()
+    local nm = asr_sel or "paraformer-zh-small"
+    local r = cgi("plug=voice&op=asr_model_use&name=" .. enc(nm))
+    if r:match('"ok":1') then
+        m.message = translate("已切换识别模型") .. "：" .. nm
+            .. translate("。转文字和会议记录都会立即使用它，不用重启")
+    else
+        m.message = translate("切换失败") .. "：" .. (r:match('"error":"(.-)"') or r)
+    end
+end
+
+b = s:option(Button, "_asrrm", translate("卸载所选模型"))
+b.inputstyle = "reset"
+function b.write()
+    local nm = asr_sel or "paraformer-zh-small"
+    local r = cgi("plug=voice&op=asr_model_remove&name=" .. enc(nm))
+    if r:match('"ok":1') then
+        m.message = translate("已卸载") .. " " .. nm .. translate("，空间已回收")
+    else
+        m.message = translate("卸载失败") .. "：" .. (r:match('"error":"(.-)"') or r)
+    end
+end
+
+o = s:option(DummyValue, "_asrprog", translate("识别模型进度"))
+o.rawhtml = true
+function o.cfgvalue()
+    local rows = {}
+    for _, nm in ipairs({ "sense-voice", "paraformer-zh", "paraformer-zh-small" }) do
+        local t = cgi("plug=voice&op=asr_model_status&name=" .. enc(nm))
+        local state
+        if not t:match('"ok":1') then
+            state = '<span style="color:#c22">读不到状态</span>'
+        else
+            local run = t:match('"running":(%d)') or "0"
+            local ins = t:match('"installed":(%d)') or "0"
+            local mb = t:match('"mb":(%d+)') or "0"
+            local have = t:match('"have_mb":(%d+)') or "0"
+            local st = t:match('"state":"([^"]*)"') or ""
+            if ins == "1" then
+                state = string.format('<span style="color:#2a2">已安装 %s MB</span>', have)
+            elseif run == "1" then
+                state = string.format('<span style="color:#26c">下载中 %s / %s MB</span>', have, mb)
+            elseif st:match("^fail") then
+                state = string.format('<span style="color:#c22">%s</span>', hesc(st))
+            else
+                state = '<span style="color:#888">未下载</span>'
+            end
+        end
+        rows[#rows + 1] = string.format(
+            '<tr><td style="padding:3px 8px;white-space:nowrap"><code>%s</code></td>'
+            .. '<td style="padding:3px 8px">%s</td></tr>', nm, state)
+    end
+    return '<table style="width:100%">' .. table.concat(rows) .. '</table>'
+end
+
+o = s:option(DummyValue, "_asrnote2", translate("说明"))
+o.rawhtml = true
+o.cfgvalue = function()
+    return translate("固件不预置任何识别模型（最大的有 228MB），全部在这里按需下载后再用。"
+        .. "多语种混合选 sense-voice；纯中文更准选 paraformer-zh；4G 板长时间转写选 paraformer-zh-small（82MB）。"
+        .. "下载走 hf-mirror，失败自动换 huggingface；装完点「把所选模型设为当前」立即生效，不用重启。"
+        .. "没装任何模型时，转文字/会议记录会提示先下载。模型存放在 /opt/asr/models，卸载即回收空间。")
 end
 
 -- ===== 本地上传模型包（离线/网络差时用） =====
@@ -253,7 +407,8 @@ o.cfgvalue = function()
 <code>date-zh.fst</code>、<code>number-zh.fst</code>
 （程序还会去找 <code>model_int8.onnx</code>／<code>date.fst</code>／<code>number.fst</code>，安装脚本已自动建软链）<br>
 <b>matcha（内置）</b>：<code>model_qdq.onnx</code>、<code>hifigan_v2.onnx</code>、<code>tokens.txt</code>、<code>lexicon.txt</code>、<code>dict/</code><br>
-<b>ASR（sense-voice）</b>：<code>/opt/asr/model/model.int8.onnx</code> + <code>tokens.txt</code>
+<b>ASR 识别模型</b>：<code>/opt/asr/models/&lt;name&gt;/model.int8.onnx</code> + <code>tokens.txt</code>
+（内置 sense-voice 在 <code>/opt/asr/model</code>；paraformer 下载时自动写 <code>model_type=paraformer</code>）
 </div>
 ]]
 end
