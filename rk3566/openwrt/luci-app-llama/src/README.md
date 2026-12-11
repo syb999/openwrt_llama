@@ -874,6 +874,52 @@ EOF
 - 模型刚拉起时 `/v1` 会 503，meeting_minutes.py 会等 `/health` 200 并重试 5 次。
 - 前端气泡会每 4 秒调 `op=minutes_read` 读增量转写，边转边贴字；完成后附纪要全文和下载链接。
 
+### curl 循环请求（题库/详情页这类“列表里缺字段”）
+
+- 用法：curl 结果卡片里点「🔁 循环匹配新请求」
+- 打开时会读源 JSON 自动识别数组和 id 类字段（候选字段直接显示），默认抓全部（0），安全上限 2 万条
+- 填：循环字段（自动识别）、新 curl 命令（用 `{{id}}` 代表字段值）、条数（0=全部）、重试次数
+- 跑起来是后台任务：弹窗显示已请求/总数与成功/失败，随时可点「中止」；
+  中止后把**已经拿到的数据**立刻写成 JSON 下载，不会丢
+- 完成/中止都会同时产出 JSON 和 CSV；CSV 只展开每条响应的 `content` 内容：
+  - `content` 是 JSON 字符串/数组/对象时自动解析，数组出一道多行，对象出多行（列式对象自动转置）
+  - 不会再把“源数组字段”和“响应字段”两份 CSV 拼在一起
+  - 没有 content 时才退回响应对象本身
+- 模板里的 `{{id}}` 在弹窗里高亮 + 实时预览；curl 进度/echo 等日志会被过滤，不会进结果
+- 后端 `op=loop` 调 `/opt/llama/agent/curl_loop.py`：递归找源 JSON 里该字段的所有值，
+  4 路并发逐条请求，结果写成一份 JSON：
+  - `results`：每条 `{id, ok, http_rc, response}`
+  - `merged`：源数组每条合并响应（`_loop_response` / `_loop_error`）
+  - 返回 `path` 可直接下载
+- 单条超时默认 20 秒（可改）；普通失败/超时/空响应/非 JSON 会退避重试，默认重试 2 次
+- 异步接口：`op=loop_start` / `op=loop_status job=...` / `op=loop_cancel job=...`；
+  进度写到 `loop_<job>.progress`，结果 `loop_<job>.json`
+- 自签名/证书错误（curl 51/60/77/83 或 stderr 含 certificate 提示）会自动给该条命令补 `-k` 再试一次，
+  结果里记 `insecure=1`，汇总会提示“N 条用了 -k，未校验证书”
+- 模板缺少 `{{id}}` 会直接报错，不会空跑 N 次
+- 中途失败不会中断整体，失败项带 `error`，最后汇总成功/失败数
+
+### 产物落地与 /tmp 清理（长时间运行不涨内存）
+
+- 最终产物统一落到 `/opt/llama_output/<YYYY-MM-DD>/<plugin>/`
+- `archive_outputs.sh`（`/opt/llama/agent/`，agent 和 cgi 启动时自动调用，60 秒节流）把
+  `/tmp/llama_agent/gen|downloads` 里 **30 分钟前**（`ACTIVE_SECS` 可覆盖）的文件搬到对应日期/插件目录；
+  原路径留一个符号链接（tmpfs 只占目录项，几乎不吃 RAM），所以旧的下载链接还能点
+- 插件目录映射：image(`fix_/whiten_/moire_/png`)、music(`sheet_/omr_/bgm_/jianpu_/mid`)、
+  meeting(`minutes_/transcript_`)、voice(`tts_/min_`)、table(`xlsx/csv`)、doc(`docx/pptx/pdf`)、
+  jsonq(`resp_/json_`)、netcap(`cap_*.pcap`)、logs(`*.log`)，其余 misc
+- 会议纪要由 `minutes_run.sh` 直接写 `/opt/llama_output/$(date +%F)/meeting/`
+- 大文件冗余：≥100MB（`BIG_MB`）且不到 2 小时（`BIG_SECS`）不搬；并且每次扫描会读 `/proc/*/fd`，
+  正被任何进程打开的文件一律跳过 —— 转码/大文件生成慢也不会被提前搬走
+- 设置 → 插件页顶部显示输出总占用（`/opt/llama_output`，总 MB/文件数 + 最近 3 天），带刷新按钮；
+  接口是 `GET /cgi-bin/agent?outstat=1`
+- 自动清理：
+  - `*.part` / `*.tmp` / `.asr_*` / `.tts_*` 超过 1 小时
+  - 会议任务的 `seg_*.wav` / `out*.txt` 超过 2 小时（取消任务时也会当场删分段）
+  - `min_*` 任务目录超过 2 天、`uploads/` 输入文件超过 2 天、符号链接超过 3 天
+- 老链接失效兜底：cgi `?file=` 在 `/tmp` 找不到时，会到 `/opt/llama_output/<最近3天>/<plugin>/` 按文件名找
+- 手动立即整理：`/opt/llama/agent/archive_outputs.sh --force`
+
 ### 内存策略（按总内存自动决定，4G/8G 都适用）
 
 - 先回收 page cache，再看 `MemTotal` / `MemAvailable`

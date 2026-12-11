@@ -30,6 +30,8 @@ p1=""; p2=""
 cleanup() {
     [ "$STOPPED" = 1 ] && start_llm
     [ -f "$D/paused" ] && rm -f "$D/paused"
+    # 失败/取消也把分段和 worker 输出删掉（transcript/progress/日志保留排查）
+    [ -d "$D" ] && rm -f "$D"/seg_*.wav "$D"/out1.txt "$D"/out2.txt
 }
 term() {
     [ -n "$p1" ] && kill "$p1" 2>/dev/null
@@ -96,10 +98,15 @@ while [ "$i" -lt "$n" ]; do
         continue
     fi
 
-    alive=0
-    kill -0 "$p1" 2>/dev/null && alive=1
-    [ -n "$p2" ] && kill -0 "$p2" 2>/dev/null && alive=1
-    if [ "$alive" = 0 ]; then
+    # 这一段应该由哪个 worker 产出：单路就 p1；双路按 0/1 奇偶分给 out1/out2
+    if [ -z "$p2" ]; then
+        w="$p1"
+    elif [ $((i % 2)) -eq 0 ]; then
+        w="$p1"
+    else
+        w="$p2"
+    fi
+    if ! kill -0 "$w" 2>/dev/null; then
         sleep 1
         line=$(lookup "$base")
         if [ -n "$line" ]; then continue; fi
@@ -130,9 +137,15 @@ python3 /opt/llama/agent/meeting_minutes.py "$D/transcript.md" "$D/minutes.md" \
 
 TS=${D##*/min_}
 G=${D%/*}
-cp "$D/transcript.md" "$G/transcript_$TS.md"
-cp "$D/minutes.md" "$G/minutes_$TS.md"
-[ -f "$D/minutes.docx" ] && cp "$D/minutes.docx" "$G/minutes_$TS.docx"
+OUTD="/opt/llama_output/$(date +%F)/meeting"
+mkdir -p "$OUTD"
+cp "$D/transcript.md" "$OUTD/transcript_$TS.md" || { prog 'fail|写入 /opt 失败（空间不足？）'; exit 1; }
+cp "$D/minutes.md" "$OUTD/minutes_$TS.md" || { prog 'fail|写入 /opt 失败（空间不足？）'; exit 1; }
+[ -f "$D/minutes.docx" ] && { cp "$D/minutes.docx" "$OUTD/minutes_$TS.docx" || { prog 'fail|写入 docx 失败'; exit 1; }; }
+# /tmp 里只留符号链接（几乎不吃 RAM），点旧链接仍然能下载
+ln -sfn "$OUTD/transcript_$TS.md" "$G/transcript_$TS.md"
+ln -sfn "$OUTD/minutes_$TS.md" "$G/minutes_$TS.md"
+[ -f "$OUTD/minutes_$TS.docx" ] && ln -sfn "$OUTD/minutes_$TS.docx" "$G/minutes_$TS.docx"
 
 prog "done|$n|$n"
 rm -f "$D"/seg_*.wav "$D"/out1.txt "$D"/out2.txt

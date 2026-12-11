@@ -214,7 +214,47 @@ static void url_decode(char *s) {
     *o = 0;
 }
 
-/* 按 job id 找日志（跨日） */
+static void day_str_dash(char *buf, size_t cap, int delta_days) {
+    time_t t = time(NULL) - (time_t)delta_days * 86400;
+    struct tm tm;
+    localtime_r(&t, &tm);
+    strftime(buf, cap, "%Y-%m-%d", &tm);
+}
+
+/* 在 /opt/llama_output/<date>/<plugin>/ 里按文件名找归档产物 */
+static int find_archived(const char *base, char *out, size_t cap) {
+    const char *root = "/opt/llama_output";
+    DIR *dp = opendir(root);
+    if (!dp) return -1;
+    struct dirent *e, *sub;
+    while ((e = readdir(dp)) != NULL) {
+        if (e->d_name[0] == '.') continue;
+        char rd[400];
+        snprintf(rd, sizeof(rd), "%s/%s", root, e->d_name);
+        DIR *rp = opendir(rd);
+        if (!rp) continue;
+        while ((sub = readdir(rp)) != NULL) {
+            if (sub->d_name[0] == '.') continue;
+            char sd[500];
+            snprintf(sd, sizeof(sd), "%s/%s", rd, sub->d_name);
+            DIR *sp = opendir(sd);
+            if (!sp) continue;
+            struct dirent *f;
+            while ((f = readdir(sp)) != NULL) {
+                if (strcmp(f->d_name, base)) continue;
+                snprintf(out, cap, "%s/%s", sd, base);
+                closedir(sp); closedir(rp); closedir(dp);
+                return access(out, R_OK) == 0 ? 0 : -1;
+            }
+            closedir(sp);
+        }
+        closedir(rp);
+    }
+    closedir(dp);
+    return -1;
+}
+
+/* 按 job id 找日志（跨日） *//* 按 job id 找日志（跨日） */
 static int find_job(const char *jid, const char *ext, char *out, size_t cap) {
     for (int d = 0; d <= KEEP_DAYS; d++) {
         char day[16];
@@ -1185,6 +1225,83 @@ static void do_upload(const char *body) {
 }
 
 /* ---------------- 下载 ---------------- */
+
+/* ---------------- /opt/llama_output 占用统计 ---------------- */
+static void dir_walk_bytes(const char *path, long long *bytes, long *files, int depth) {
+    DIR *d = opendir(path);
+    if (!d) return;
+    struct dirent *e;
+    char p[700];
+    while ((e = readdir(d)) != NULL) {
+        if (e->d_name[0] == '.') continue;
+        struct stat st;
+        snprintf(p, sizeof(p), "%s/%s", path, e->d_name);
+        if (lstat(p, &st) != 0) continue;
+        if (S_ISDIR(st.st_mode)) {
+            if (depth < 3) dir_walk_bytes(p, bytes, files, depth + 1);
+        } else if (S_ISREG(st.st_mode)) {
+            *bytes += (long long)st.st_size;
+            (*files)++;
+        }
+    }
+    closedir(d);
+}
+
+static void do_outstat(void) {
+    const char *root = "/opt/llama_output";
+    long long total = 0;
+    long total_files = 0;
+    char days[40][16];
+    long long dbytes[40];
+    long dfiles[40];
+    int nd = 0;
+
+    DIR *dp = opendir(root);
+    if (dp) {
+        struct dirent *e;
+        while ((e = readdir(dp)) != NULL && nd < 40) {
+            if (e->d_name[0] == '.') continue;
+            char p[600];
+            snprintf(p, sizeof(p), "%s/%s", root, e->d_name);
+            struct stat st;
+            if (stat(p, &st) != 0 || !S_ISDIR(st.st_mode)) continue;
+            long long b = 0;
+            long f = 0;
+            dir_walk_bytes(p, &b, &f, 0);
+            snprintf(days[nd], sizeof(days[nd]), "%s", e->d_name);
+            dbytes[nd] = b;
+            dfiles[nd] = f;
+            nd++;
+            total += b;
+            total_files += f;
+        }
+        closedir(dp);
+    }
+
+    /* 视频插件写 /opt/llama/out（大文件不进 tmpfs），也算进总占用 */
+    long long other = 0;
+    long ofiles = 0;
+    dir_walk_bytes("/opt/llama/out", &other, &ofiles, 0);
+    total += other;
+    total_files += ofiles;
+
+    char out[4096];
+    size_t o = 0;
+    o += (size_t)snprintf(out + o, sizeof(out) - o,
+        "{\"ok\":1,\"bytes\":%lld,\"mb\":%.1f,\"files\":%ld,"
+        "\"other_bytes\":%lld,\"other_mb\":%.1f,\"days\":[",
+        total, (double)total / 1048576.0, total_files,
+        other, (double)other / 1048576.0);
+    for (int i = 0; i < nd; i++) {
+        o += (size_t)snprintf(out + o, sizeof(out) - o,
+            "%s{\"d\":\"%s\",\"bytes\":%lld,\"mb\":%.1f,\"files\":%ld}",
+            i ? "," : "", days[i], dbytes[i],
+            (double)dbytes[i] / 1048576.0, dfiles[i]);
+    }
+    snprintf(out + o, sizeof(out) - o, "]}");
+    out_json("%s", out);
+}
+
 static void do_file(const char *fname) {
     /* 只取文件名，防目录穿越 */
     const char *base = strrchr(fname, '/');
@@ -1217,6 +1334,10 @@ static void do_file(const char *fname) {
     const char *hit = NULL;
     for (int i = 0; i < nc; i++) {
         if (access(cand[i], R_OK) == 0) { hit = cand[i]; break; }
+    }
+    if (!hit) {
+        char ap[700];
+        if (find_archived(base, ap, sizeof(ap)) == 0) hit = ap;
     }
     if (!hit) {
         out_json("{\"ok\":0,\"error\":\"文件不存在: %s\"}", base);
@@ -1306,6 +1427,9 @@ int main(void) {
     const char *qs = getenv("QUERY_STRING");
     if (!method) method = "GET";
     if (!qs) qs = "";
+    if (strstr(qs, "outstat=1")) { do_outstat(); return 0; }
+    /* 顺手把 /tmp 里完成的产物归档到 /opt/llama_output（脚本 60s 节流，几乎无开销） */
+    system("/opt/llama/agent/archive_outputs.sh >/dev/null 2>&1 &");
 
     /* ?vprog=<id> —— 查视频后台任务的进度。
      * 这是给页面进度条用的轻量接口：不经过模型、不占 agent 单任务锁，

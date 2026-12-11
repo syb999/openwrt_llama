@@ -69,7 +69,9 @@ install: all
 	install -m 755 memstat.sh $(DESTDIR)/opt/llama/agent/
 	install -m 755 demoire.py $(DESTDIR)/opt/llama/agent/demoire.py
 	install -m 755 meeting_minutes.py $(DESTDIR)/opt/llama/agent/meeting_minutes.py
+	install -m 755 curl_loop.py $(DESTDIR)/opt/llama/agent/curl_loop.py
 	install -m 755 minutes_run.sh $(DESTDIR)/opt/llama/agent/minutes_run.sh
+	install -m 755 archive_outputs.sh $(DESTDIR)/opt/llama/agent/archive_outputs.sh
 
 clean:
 	rm -f agent cgi mediad desub_fill desub_shot $(PLUGINS:%=plugins/%.so) tests/test_math tests/test_json tests/test_plugin tests/test_doc

@@ -304,6 +304,7 @@ static int log_done(const char *logpath) {
 /* 同时只允许一个安装：两次点击会共用 /tmp/mdl.pkg、/tmp/mdl_x，
  * 后一个把前一个的输入文件删掉 → 两个都失败（日志里是 can't open '/tmp/mdl.pkg'） */
 #define MDL_LOCK WORK_DIR "/.mdl.lock"
+#define MDL_NAME WORK_DIR "/.mdl.name"
 static int install_locked(void) {
     FILE *f = fopen(MDL_LOCK, "r");
     if (!f) return 0;
@@ -387,7 +388,21 @@ static char *op_model_install(const char *json_in) {
     char sh[6000];
     snprintf(sh, sizeof(sh),
         "( echo '[1/4] 下载'; DIR=%s; U=%s; rm -f /tmp/mdl.pkg; ok=0; "
-        "for u in \"$U\" \"https://gh-proxy.com/$U\" \"https://ghproxy.net/$U\"; do "
+        "if command -v aria2c >/dev/null 2>&1; then "
+        "for u in \"https://gh-proxy.com/$U\" \"https://ghproxy.net/$U\" \"$U\"; do "
+        "echo \"下载源(aria2): $u\"; "
+        "if aria2c -x8 -s8 -k1M --file-allocation=none --allow-overwrite=true "
+        "--check-certificate=false "
+        "--auto-file-renaming=false --connect-timeout=10 --timeout=25 "
+        "--lowest-speed-limit=4096 --max-tries=2 --retry-wait=2 "
+        "--console-log-level=warn --summary-interval=5 "
+        "-d /tmp -o mdl.pkg \"$u\"; then ok=1; break; fi; "
+        "echo '这个源失败或太慢，换下一个'; "
+        "SZ=$(wc -c < /tmp/mdl.pkg 2>/dev/null || echo 0); "
+        "[ \"$SZ\" -gt 10000000 ] || rm -f /tmp/mdl.pkg; "
+        "done; "
+        "else "
+        "for u in \"https://gh-proxy.com/$U\" \"https://ghproxy.net/$U\" \"$U\"; do "
         "echo \"下载源: $u\"; "
         "if curl -fL -C - --retry 2 --connect-timeout 15 --speed-limit 4096 --speed-time 90 "
         "-o /tmp/mdl.pkg \"$u\"; then ok=1; break; fi; "
@@ -395,6 +410,7 @@ static char *op_model_install(const char *json_in) {
         "SZ=$(wc -c < /tmp/mdl.pkg 2>/dev/null || echo 0); "
         "[ \"$SZ\" -gt 10000000 ] || rm -f /tmp/mdl.pkg; "
         "done; "
+        "fi; "
         "[ $ok = 1 ] || { echo '下载失败（GitHub 和两个加速源都试过）'; "
         "rm -f /tmp/mdl.pkg " MDL_LOCK "; exit 1; }; "
         "SZ=$(wc -c < /tmp/mdl.pkg); "
@@ -427,6 +443,10 @@ static char *op_model_install(const char *json_in) {
         "cd \"$DIR\" && ( %s ); echo '[4/4] 完成'; du -sm \"$DIR\"; "
         "rm -f /tmp/mdl.pkg " MDL_LOCK " ) > %s 2>&1 & echo $! > " MDL_LOCK,
         q2, q1, M->post[0] ? M->post : "true", q3);
+    /* 记录当前正在装哪个模型：model_status 有三个模型的行，不能因为
+       共用 .mdl.lock 就把三个都显示成“下载中”。 */
+    FILE *nf = fopen(MDL_NAME, "w");
+    if (nf) { fputs(M->name, nf); fclose(nf); }
     int rc = system(sh);
     if (rc != 0) return jerr("启动安装任务失败");
     char *o = malloc(1000);
@@ -504,6 +524,16 @@ static char *op_model_status(const char *json_in) {
     FILE *lf = fopen(MDL_LOCK, "r");
     if (lf) { if (fscanf(lf, "%ld", &lpid) != 1) lpid = 0; fclose(lf); }
     if (lpid > 0 && kill((pid_t)lpid, 0) == 0) running = 1;
+    /* .mdl.lock 是全局的，不能让 zh-en / kokoro / custom 三行都显示 running；
+       当前模型名单独写在 .mdl.name。 */
+    if (running) {
+        char an[32] = {0};
+        FILE *nfr = fopen(MDL_NAME, "r");
+        if (nfr) { if (!fgets(an, sizeof(an), nfr)) an[0] = 0; fclose(nfr); }
+        size_t al = strlen(an);
+        while (al && (an[al-1] == '\n' || an[al-1] == '\r' || an[al-1] == ' ')) an[--al] = 0;
+        if (an[0] && strcmp(an, mname)) running = 0;
+    }
     /* 装完的判定：目录里有东西、进程已退出，且（日志跑到 [4/4] 或体积够大）。
      * 只看日志会把“卸了但日志还在”的模型误报成已装；
      * 不判进程会把 [3/4] 收尾阶段就显示成“已安装”。 */
@@ -516,7 +546,14 @@ static char *op_model_status(const char *json_in) {
     /* 下载阶段给页面一个真实数字：/tmp/mdl.pkg 现在多大（解包阶段已经删了，所以会是 0） */
     long dl_mb = 0;
     struct stat st_pkg;
-    if (stat("/tmp/mdl.pkg", &st_pkg) == 0) dl_mb = (long)(st_pkg.st_size >> 20);
+    if (stat("/tmp/mdl.pkg", &st_pkg) == 0) {
+        /* aria2 会先把目标文件长度建成完整大小，st_size 一开始就是 159MB，
+         * 但实际只写入几 MB；用已分配的 512 字节块数才是真实下载进度。 */
+        long blocks = (long)st_pkg.st_blocks;
+        dl_mb = (long)((blocks * 512) >> 20);
+        if (dl_mb <= 0) dl_mb = (long)(st_pkg.st_size >> 20);
+    }
+    if (!running) dl_mb = 0;
     int exp_mb = M ? M->exp_mb : 0;
     char *o = malloc(strlen(esc) + 900);
     if (!o) return NULL;
@@ -1218,46 +1255,57 @@ static char *op_asr_model_install(const char *json_in) {
     char d[400], prog[500];
     asr_install_dir(name, d, sizeof(d));
     snprintf(prog, sizeof(prog), "%s/.state", d);
+    mkdir("/opt/asr", 0777);
     mkdir(ASR_MODELS, 0777);
     mkdir(d, 0777);
-    char qd[900], qstate[900];
+    char qd[900], qstate[900], qms[900];
     sh_quote(d, qd, sizeof(qd));
     sh_quote(prog, qstate, sizeof(qstate));
-    char sh[2600];
+    const char *msrepo = "";
+    if (!strcmp(name, "paraformer-zh"))
+        msrepo = "https://modelscope.cn/models/pengzhendong/sherpa-onnx-paraformer-zh/resolve/master";
+    else if (!strcmp(name, "paraformer-zh-small"))
+        msrepo = "https://modelscope.cn/models/pengzhendong/sherpa-onnx-paraformer-zh-small/resolve/master";
+    sh_quote(msrepo, qms, sizeof(qms));
+    char sh[8000];
     snprintf(sh, sizeof(sh),
-        "( D=%s; R=%s; echo running > %s; : > $D/install.log; "
+        "( D=%s; R=%s; MS=%s; echo running > %s; : > $D/install.log; "
         "rm -f $D/model.int8.onnx.part $D/model.int8.onnx.part.aria2; "
         "if command -v aria2c >/dev/null 2>&1; then "
-        "for B in https://hf-mirror.com https://huggingface.co; do "
-        "aria2c -x8 -s8 -k1M --file-allocation=none --allow-overwrite=true "
-        "--console-log-level=error -d $D -o model.int8.onnx.part "
-        "\"$B/$R/resolve/main/model.int8.onnx\" >> $D/install.log 2>&1 && break; done; "
+        "for B in \"$MS\" https://hf-mirror.com https://huggingface.co; do "
+        "[ -n \"$B\" ] || continue; "
+        "if [ \"$B\" = \"$MS\" ]; then U=\"$B/model.int8.onnx\"; else U=\"$B/$R/resolve/main/model.int8.onnx\"; fi; "
+        "aria2c -x8 -s8 -k1M --file-allocation=none --allow-overwrite=true --check-certificate=false "
+        "--connect-timeout=10 --timeout=25 --max-tries=2 --retry-wait=2 --console-log-level=error "
+        "-d $D -o model.int8.onnx.part \"$U\" >> $D/install.log 2>&1 && break; done; "
         "else "
-        "for B in https://hf-mirror.com https://huggingface.co; do "
-        "curl -fL -C - --connect-timeout 15 --retry 2 "
-        "-o $D/model.int8.onnx.part \"$B/$R/resolve/main/model.int8.onnx\" "
-        ">> $D/install.log 2>&1 && break; done; "
+        "for B in \"$MS\" https://hf-mirror.com https://huggingface.co; do "
+        "[ -n \"$B\" ] || continue; "
+        "if [ \"$B\" = \"$MS\" ]; then U=\"$B/model.int8.onnx\"; else U=\"$B/$R/resolve/main/model.int8.onnx\"; fi; "
+        "curl -fL -k -C - --connect-timeout 15 --retry 2 "
+        "-o $D/model.int8.onnx.part \"$U\" >> $D/install.log 2>&1 && break; done; "
         "fi; "
         "[ -s $D/model.int8.onnx.part ] || { echo 'fail 模型下载失败（见 install.log）' > %s; exit 1; }; "
         "sz=$(stat -c %%s $D/model.int8.onnx.part 2>/dev/null); "
         "[ \"$sz\" = \"%ld\" ] || { echo \"fail 下载不完整（$sz / %ld 字节），请重新下载\" > %s; rm -f $D/model.int8.onnx.part; exit 1; }; "
         "if command -v aria2c >/dev/null 2>&1; then "
-        "aria2c -x4 -k1M --file-allocation=none --allow-overwrite=true --console-log-level=error "
-        "-d $D -o tokens.txt \"https://hf-mirror.com/$R/resolve/main/tokens.txt\" "
-        ">> $D/install.log 2>&1 "
-        "|| aria2c -x4 --allow-overwrite=true -d $D -o tokens.txt "
-        "\"https://huggingface.co/$R/resolve/main/tokens.txt\" >> $D/install.log 2>&1; "
+        "for B in \"$MS\" https://hf-mirror.com https://huggingface.co; do "
+        "[ -n \"$B\" ] || continue; "
+        "if [ \"$B\" = \"$MS\" ]; then U=\"$B/tokens.txt\"; else U=\"$B/$R/resolve/main/tokens.txt\"; fi; "
+        "aria2c -x4 -k1M --file-allocation=none --allow-overwrite=true --check-certificate=false "
+        "--connect-timeout=10 --timeout=25 --max-tries=2 --retry-wait=2 --console-log-level=error "
+        "-d $D -o tokens.txt \"$U\" >> $D/install.log 2>&1 && break; done; "
         "else "
-        "curl -fL --connect-timeout 15 -o $D/tokens.txt "
-        "\"https://hf-mirror.com/$R/resolve/main/tokens.txt\" >> $D/install.log 2>&1 "
-        "|| curl -fL --connect-timeout 15 -o $D/tokens.txt "
-        "\"https://huggingface.co/$R/resolve/main/tokens.txt\" >> $D/install.log 2>&1; "
+        "for B in \"$MS\" https://hf-mirror.com https://huggingface.co; do "
+        "[ -n \"$B\" ] || continue; "
+        "if [ \"$B\" = \"$MS\" ]; then U=\"$B/tokens.txt\"; else U=\"$B/$R/resolve/main/tokens.txt\"; fi; "
+        "curl -fL -k --connect-timeout 15 -o $D/tokens.txt \"$U\" >> $D/install.log 2>&1 && break; done; "
         "fi; "
         "tsz=$(stat -c %%s $D/tokens.txt 2>/dev/null); "
         "[ \"${tsz:-0}\" -gt 10000 ] || { echo 'fail tokens 下载失败（文件太小）' > %s; exit 1; }; "
         "mv $D/model.int8.onnx.part $D/model.int8.onnx; rm -f $D/model.int8.onnx.part.aria2; echo %s > $D/model_type; "
         "echo done > %s ) >/dev/null 2>&1 & echo $! > %s/install.pid",
-        qd, m->repo, qstate, qstate,
+        qd, m->repo, qms, qstate, qstate,
         m->bytes, m->bytes, qstate, qstate,
         strcmp(name, "sense-voice") ? "paraformer" : "sense_voice",
         qstate, qd);
@@ -1386,6 +1434,15 @@ static char *op_minutes_cancel(const char *json_in) {
     snprintf(progf, sizeof(progf), "%s/progress", job);
     FILE *pf = fopen(progf, "w");
     if (pf) { fputs("fail|任务已取消", pf); fclose(pf); }
+    /* 取消/中断留下的分段和 worker 输出最占空间（每 25 秒 800KB），当场删掉 */
+    {
+        char qj[900], cmd[2000];
+        sh_quote(job, qj, sizeof(qj));
+        snprintf(cmd, sizeof(cmd),
+                 "rm -f %s/seg_*.wav %s/out1.txt %s/out2.txt %s/asr1.err %s/asr2.err 2>/dev/null",
+                 qj, qj, qj, qj, qj);
+        system(cmd);
+    }
     if (had_paused) {
         /* 任务停过 llama：取消后要把它拉回来（trap 可能没来得及跑） */
         system("/etc/init.d/llama start >/dev/null 2>&1");

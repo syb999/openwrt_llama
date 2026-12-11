@@ -3172,6 +3172,9 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--memcheck")) g_memcheck = 1;
         else task = argv[i];
     }
+    /* 把 /tmp 里的最终产物搬到 /opt/llama_output/<date>/<plugin>/（脚本自带 60s 节流） */
+    system("/opt/llama/agent/archive_outputs.sh >/dev/null 2>&1 &");
+
     if (!task && !env_only && !auto_list && !auto_name && !auto_stop_name && !auto_state_only) {
         fprintf(stderr,
             "用法:\n"

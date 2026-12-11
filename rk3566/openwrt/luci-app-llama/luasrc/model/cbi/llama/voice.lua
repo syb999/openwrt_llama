@@ -144,7 +144,50 @@ function o.cfgvalue()
             '<tr><td style="padding:3px 8px;white-space:nowrap"><code>%s</code></td>'
             .. '<td style="padding:3px 8px">%s</td></tr>', nm, state)
     end
-    return '<table style="width:100%">' .. table.concat(rows) .. '</table>'
+    local html = '<div id="tts_progress"><table style="width:100%">'
+        .. table.concat(rows) .. '</table></div>'
+    html = html .. [==[
+<script>
+(function(){
+ var N=['zh-en','kokoro','custom'];
+ function E(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}
+ function T(nm,st){
+  var h='<tr><td style="padding:3px 8px;white-space:nowrap"><code>'+E(nm)+'</code></td><td style="padding:3px 8px">';
+  var ins=parseInt(st.installed||0,10), run=parseInt(st.running||0,10);
+  var mb=parseInt(st.mb||0,10), dl=parseInt(st.dl_mb||0,10), exp=parseInt(st.exp_mb||0,10);
+  var stage='', mm=String(st.log||'').match(/\[([1-4])\/4\][^\r\n\\]*/g);
+  if(mm && mm.length) stage=mm[mm.length-1];
+  if(ins) h+='<span style="color:#2a2">已装'+(mb?' '+mb+' MB':'')+'</span>';
+  else if(run){ if(dl>0) h+='<span style="color:#26c">下载中 '+dl+' / '+(exp||'?')+' MB</span>';
+                else h+='<span style="color:#26c">'+(stage?E(stage):'安装中…')+'</span>'; }
+  else if(st.log) h+='<span style="color:#c22">上次没跑完'+(stage?'（'+E(stage)+'）':'')+'</span>';
+  else h+='<span style="color:#888">未开始</span>';
+  return h+'</td></tr>';
+ }
+ function tick(){
+  var rows={}, left=N.length;
+  N.forEach(function(nm){
+   var x=new XMLHttpRequest();
+   x.open('GET','/cgi-bin/agent?plug=voice&op=model_status&name='+encodeURIComponent(nm),true);
+   x.onreadystatechange=function(){
+    if(x.readyState!==4) return;
+    var st={}; try{st=JSON.parse(x.responseText);}catch(e){}
+    rows[nm]=T(nm,st);
+    if(--left===0){
+     /* 按 N 的固定顺序拼，不能按请求返回先后追加，否则三行会乱跳 */
+     var out='';
+     N.forEach(function(n){ out+=rows[n]||''; });
+     var e=document.getElementById('tts_progress'); if(e)e.innerHTML='<table style="width:100%">'+out+'</table>';
+    }
+   };
+   x.send();
+  });
+ }
+ tick(); setInterval(tick,2000);
+})();
+</script>
+]==]
+    return html
 end
 
 -- 卸载按模型分开，不受下拉框影响（下拉框每次提交会回到默认值）
@@ -331,7 +374,48 @@ function o.cfgvalue()
             '<tr><td style="padding:3px 8px;white-space:nowrap"><code>%s</code></td>'
             .. '<td style="padding:3px 8px">%s</td></tr>', nm, state)
     end
-    return '<table style="width:100%">' .. table.concat(rows) .. '</table>'
+    local html = '<div id="asr_progress"><table style="width:100%">'
+        .. table.concat(rows) .. '</table></div>'
+    html = html .. [==[
+<script>
+(function(){
+ var N=['sense-voice','paraformer-zh','paraformer-zh-small'];
+ function E(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}
+ function T(nm,st){
+  var h='<tr><td style="padding:3px 8px;white-space:nowrap"><code>'+E(nm)+'</code></td><td style="padding:3px 8px">';
+  var ins=parseInt(st.installed||0,10), run=parseInt(st.running||0,10);
+  var active=parseInt(st.active||0,10), have=parseInt(st.have_mb||0,10);
+  var mb=parseInt(st.mb||0,10), state=String(st.state||'');
+  if(active) h+='<span style="color:#2a2;font-weight:600">当前使用</span>';
+  else if(ins) h+='<span style="color:#2a2">已安装 '+have+' MB</span>';
+  else if(run) h+='<span style="color:#26c">下载中 '+have+' / '+mb+' MB</span>';
+  else if(state.indexOf('fail')===0) h+='<span style="color:#c22">'+E(state)+'（日志：/opt/asr/models/'+E(nm)+'/install.log）</span>';
+  else h+='<span style="color:#888">未下载</span>';
+  return h+'</td></tr>';
+ }
+ function tick(){
+  var rows={}, left=N.length;
+  N.forEach(function(nm){
+   var x=new XMLHttpRequest();
+   x.open('GET','/cgi-bin/agent?plug=voice&op=asr_model_status&name='+encodeURIComponent(nm),true);
+   x.onreadystatechange=function(){
+    if(x.readyState!==4) return;
+    var st={}; try{st=JSON.parse(x.responseText);}catch(e){}
+    rows[nm]=T(nm,st);
+    if(--left===0){
+     var out=''; N.forEach(function(n){ out+=rows[n]||''; });
+     var e=document.getElementById('asr_progress');
+     if(e)e.innerHTML='<table style="width:100%">'+out+'</table>';
+    }
+   };
+   x.send();
+  });
+ }
+ tick(); setInterval(tick,2000);
+})();
+</script>
+]==]
+    return html
 end
 
 o = s:option(DummyValue, "_asrnote2", translate("说明"))

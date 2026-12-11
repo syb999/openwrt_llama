@@ -723,7 +723,7 @@
     "        time.sleep(0.3)\n" \
     "\n" \
     "\n" \
-    "def _frame_sigs(drv, depth=2):\n" \
+    "def _frame_sigs(drv, depth=4):\n" \
     "    \"\"\"记下每个 frame 的文档指纹：{(0,1): \"url|文本长度|元素数\"}。\n" \
     "\n" \
     "    门户首页基本都是 frameset：点菜单只是把 main frame 换掉，顶层 URL 一点不动。\n" \
@@ -768,7 +768,7 @@
     "    return sigs\n" \
     "\n" \
     "\n" \
-    "def _frame_has_text(drv, want, depth=2):\n" \
+    "def _frame_has_text(drv, want, depth=4):\n" \
     "    \"\"\"在所有 frame 里找这段文字，找到就**切进那个 frame**并返回路径。\"\"\"\n" \
     "    if not want:\n" \
     "        return None\n" \
@@ -949,7 +949,7 @@
     "        time.sleep(0.3)\n" \
     "\n" \
     "\n" \
-    "def _click_text_anywhere(drv, text, depth=2):\n" \
+    "def _click_text_anywhere(drv, text, depth=4):\n" \
     "    \"\"\"按文字点元素：先在当前文档点，找不到就钻进 frame/iframe 里点。\n" \
     "\n" \
     "    老门户首页常是 `<frameset>`：菜单在 top frame、内容在 main frame。\n" \
@@ -958,6 +958,10 @@
     "\n" \
     "    返回：\"\" = 当前/主文档点到了；tuple = 点中的 frame 路径；None = 没找到。\n" \
     "    \"\"\"\n" \
+    "    try:\n" \
+    "        _settle_page(drv, 2.0)\n" \
+    "    except Exception:\n" \
+    "        pass\n" \
     "    try:\n" \
     "        if _click_text_real(drv, text):\n" \
     "            return \"\"\n" \
@@ -1134,12 +1138,64 @@
     "        pass\n" \
     "\n" \
     "\n" \
-    "def new_driver(width=1366, height=900):\n" \
+    "def _hosts_lookup(host):\n" \
+    "    \"\"\"优先读 /etc/hosts：内网域名/手工映射不走 DNS。\"\"\"\n" \
+    "    try:\n" \
+    "        with open(\"/etc/hosts\") as f:\n" \
+    "            for line in f:\n" \
+    "                line = line.split(\"#\", 1)[0].strip()\n" \
+    "                if not line:\n" \
+    "                    continue\n" \
+    "                parts = line.split()\n" \
+    "                if len(parts) >= 2 and host in parts[1:]:\n" \
+    "                    return parts[0]\n" \
+    "    except Exception:\n" \
+    "        pass\n" \
+    "    return \"\"\n" \
+    "def _host_rule(url):\n" \
+    "    \"\"\"先查 /etc/hosts，再解析域名；命中就映射到固定 IP。\n" \
+    "    chroot 里的 Chrome 只认 /etc/resolv.conf，经常拿不到主系统的 hosts；\n" \
+    "    dnsmasq/hosts 条目；Python 在宿主 musl 侧解析是正常的。先解析一次，\n" \
+    "    私网地址就写 --host-resolver-rules，绕开 chroot DNS。\"\"\"\n" \
+    "    try:\n" \
+    "        from urllib.parse import urlparse\n" \
+    "        import ipaddress, socket\n" \
+    "        h = urlparse(url).hostname or \"\"\n" \
+    "        if not h:\n" \
+    "            return \"\"\n" \
+    "        try:\n" \
+    "            ipaddress.ip_address(h)\n" \
+    "            return \"\"\n" \
+    "        except Exception:\n" \
+    "            pass\n" \
+    "        hip = _hosts_lookup(h)\n" \
+    "        if hip:\n" \
+    "            return \"--host-resolver-rules=MAP %s %s\" % (h, hip)\n" \
+    "        ips = []\n" \
+    "        for ai in socket.getaddrinfo(h, 443, socket.AF_INET):\n" \
+    "            ip = ai[4][0]\n" \
+    "            if ip not in ips:\n" \
+    "                ips.append(ip)\n" \
+    "        if not ips:\n" \
+    "            return \"\"\n" \
+    "        for ip in ips:\n" \
+    "            try:\n" \
+    "                if ipaddress.ip_address(ip).is_private:\n" \
+    "                    return \"--host-resolver-rules=MAP %s %s\" % (h, \",\".join(ips))\n" \
+    "            except Exception:\n" \
+    "                pass\n" \
+    "        return \"\"\n" \
+    "    except Exception:\n" \
+    "        return \"\"\n" \
+    "def new_driver(width=1366, height=900, url=\"\"):\n" \
     "    from selenium import webdriver\n" \
     "    from selenium.webdriver.chrome.options import Options\n" \
     "    from selenium.webdriver.chrome.service import Service\n" \
     "\n" \
     "    o = Options()\n" \
+    "    _hr = _host_rule(url)\n" \
+    "    if _hr:\n" \
+    "        o.add_argument(_hr)\n" \
     "    # 板上走 glibc chroot 里的 chrome：binary_location 要写 chroot 内的路径\n" \
     "    # （宿主上 /opt/chrome/chrome-headless-shell 不存在，不能拿 exists 判断）\n" \
     "    # 判断依据是 cdrv.sh 在不在。本机开发时用它启动系统 chrome。\n" \
@@ -1289,7 +1345,7 @@
     "    url = req.get(\"url\") or \"\"\n" \
     "    if not url:\n" \
     "        fail(\"缺少 url\")\n" \
-    "    drv = new_driver()\n" \
+    "    drv = new_driver(url=url)\n" \
     "    try:\n" \
     "        try:\n" \
     "            drv.get(url)\n" \
@@ -1452,7 +1508,7 @@
     "    if not steps:\n" \
     "        fail(\"缺少 steps（先用 probe 探测，再把填表/点击动作排进来）\")\n" \
     "\n" \
-    "    drv = new_driver()\n" \
+    "    drv = new_driver(url=url)\n" \
     "    try:\n" \
     "        try:\n" \
     "            drv.get(url)\n" \
@@ -1630,6 +1686,32 @@
     "                    pass\n" \
     "            pending = None\n" \
     "\n" \
+    "        # 收尾时如果最后一步打开了新窗口/标签页，确保截图和 final_url 都在\n" \
+    "        # 最新的那个页面上；否则会停留在登录页，看起来像没跳转。\n" \
+    "        try:\n" \
+    "            _hs = list(drv.window_handles)\n" \
+    "            _chosen = None\n" \
+    "            # 从最新窗口往前找：必须是 about:blank 之外的、有正文的页面。\n" \
+    "            # 不能只看 IGNORE_WINDOWS：目标页如果先空白几秒再渲染，会被旧逻辑\n" \
+    "            # 永久跳过，最后截图又回到登录页。\n" \
+    "            for _h in reversed(_hs):\n" \
+    "                try:\n" \
+    "                    drv.switch_to.window(_h)\n" \
+    "                    _settle_page(drv, 1.5)\n" \
+    "                    _u, _n = _doc_state(drv)\n" \
+    "                    if _u and not _u.startswith(\"about:\") and _n > 0:\n" \
+    "                        _chosen = _h\n" \
+    "                        break\n" \
+    "                except Exception:\n" \
+    "                    continue\n" \
+    "            if _chosen is None and _hs:\n" \
+    "                try:\n" \
+    "                    drv.switch_to.window(_hs[-1])\n" \
+    "                except Exception:\n" \
+    "                    pass\n" \
+    "            drv.switch_to.default_content()\n" \
+    "        except Exception:\n" \
+    "            pass\n" \
     "        # 等页面稳定（跳转后 cookie 才写进去）\n" \
     "        time.sleep(float(req.get(\"settle\", 2.5)))\n" \
     "        _drain_alerts(drv)\n" \
@@ -2814,6 +2896,10 @@
     "    比\"按文字找\"可靠；而门户的菜单又常常在 iframe（name=mainFrame）里，\n" \
     "    只查主文档必然找不到。返回 \"\" / frame 路径 / None。\n" \
     "    \"\"\"\n" \
+    "    try:\n" \
+    "        _settle_page(drv, 2.0)\n" \
+    "    except Exception:\n" \
+    "        pass\n" \
     "    if not sel and not xpath:\n" \
     "        return None\n" \
     "    el = _find_by_selector(drv, sel, xpath)\n" \
@@ -2853,7 +2939,7 @@
     "                    pass\n" \
     "        return None\n" \
     "\n" \
-    "    return walk((), 2)\n" \
+    "    return walk((), 4)\n" \
     "\n" \
     "\n" \
     "def _text_candidates(drv, text, depth=2, limit=10):\n" \
@@ -3302,7 +3388,7 @@
     "\n" \
     "    history = []\n" \
     "    last = None\n" \
-    "    drv = new_driver()\n" \
+    "    drv = new_driver(url=url)\n" \
     "    try:\n" \
     "        for attempt in range(tries):\n" \
     "            r = _login_once(drv, url, user, pwd, req, attempt)\n" \
@@ -3977,7 +4063,7 @@
     "    if not url:\n" \
     "        fail(\"缺少 url（起始页地址）\")\n" \
     "\n" \
-    "    drv = new_driver()\n" \
+    "    drv = new_driver(url=url)\n" \
     "    try:\n" \
     "        # ---- 打开起始页 ----\n" \
     "        try:\n" \
@@ -4403,7 +4489,7 @@
     "    n_steps = int(req.get(\"steps\", 26))\n" \
     "    tries = max(1, int(req.get(\"tries\", 3)))\n" \
     "\n" \
-    "    drv = new_driver()\n" \
+    "    drv = new_driver(url=url)\n" \
     "    history = []\n" \
     "    try:\n" \
     "        drv.get(url)\n" \
@@ -5110,7 +5196,7 @@
     "    ok_npu, why_npu = _ppocr_usable()\n" \
     "    if not ok_npu:\n" \
     "        fail(why_npu, npu_unavailable=True, cma_free_kb=_cma_free_kb())\n" \
-    "    drv = new_driver()\n" \
+    "    drv = new_driver(url=url)\n" \
     "    try:\n" \
     "        try:\n" \
     "            drv.get(url)\n" \
@@ -5136,7 +5222,7 @@
     "\n" \
     "def do_cookie(req):\n" \
     "    url = req.get(\"url\") or \"\"\n" \
-    "    drv = new_driver()\n" \
+    "    drv = new_driver(url=url)\n" \
     "    try:\n" \
     "        if url:\n" \
     "            try:\n" \
@@ -5169,7 +5255,7 @@
     "    url = req.get(\"url\") or \"\"\n" \
     "    path = req.get(\"path\") or (WORKDIR + \"/shot.png\")\n" \
     "    ensure_dir(path)\n" \
-    "    drv = new_driver(int(req.get(\"width\", 1366)), int(req.get(\"height\", 900)))\n" \
+    "    drv = new_driver(int(req.get(\"width\", 1366)), int(req.get(\"height\", 900)), url=url)\n" \
     "    try:\n" \
     "        if url:\n" \
     "            try:\n" \

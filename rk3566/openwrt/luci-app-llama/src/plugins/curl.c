@@ -1119,10 +1119,247 @@ static int build_request(const char *json, curlreq_t *r, char *err, size_t errca
     return 0;
 }
 
+
+/* ---------------- 循环请求 ----------------
+ * 上一份 JSON 里每个条目有 id，新接口是 /detail?id=xxx。
+ * 用户给一个带 {{id}} 的 curl 模板，这里逐条请求并汇总成一份 JSON。
+ * 实际请求交给 curl_loop.py（并发 + JSON 合并）；本函数只负责参数和落盘。
+ */
+static void sq(const char *in, char *out, size_t cap) {
+    size_t o = 0;
+    if (o + 1 < cap) out[o++] = '\'';
+    for (const char *q = in; *q && o + 4 < cap; q++) {
+        if (*q == '\'') {
+            out[o++] = '\''; out[o++] = '\\'; out[o++] = '\''; out[o++] = '\'';
+        } else {
+            out[o++] = *q;
+        }
+    }
+    if (o + 1 < cap) out[o++] = '\'';
+    out[o] = 0;
+}
+
+static int resolve_src(const char *in, char *out, size_t cap) {
+    if (!in || !in[0]) return -1;
+    if (access(in, R_OK) == 0) { snprintf(out, cap, "%s", in); return 0; }
+    const char *base = strrchr(in, '/');
+    base = base ? base + 1 : in;
+    const char *dirs[] = { WORK_DIR "/gen", WORK_DIR "/downloads", WORK_DIR, NULL };
+    for (int i = 0; dirs[i]; i++) {
+        snprintf(out, cap, "%s/%s", dirs[i], base);
+        if (access(out, R_OK) == 0) return 0;
+    }
+    return -1;
+}
+
+static char *run_loop(const char *json_in) {
+    char src[700] = {0}, tpl[16384] = {0}, field[80] = "id", out[760] = {0};
+    jget(json_in, "file", src, sizeof(src));
+    if (!src[0]) jget(json_in, "path", src, sizeof(src));
+    jget(json_in, "curl", tpl, sizeof(tpl));
+    if (!tpl[0]) jget(json_in, "template", tpl, sizeof(tpl));
+    if (!jget(json_in, "field", field, sizeof(field)) || !field[0])
+        snprintf(field, sizeof(field), "id");
+    jget(json_in, "out", out, sizeof(out));
+
+    /* 字段名只允许字母数字下划线点，防注入 shell */
+    for (char *q = field; *q; q++) {
+        if (!(isalnum((unsigned char)*q) || *q == '_' || *q == '.' || *q == '-')) *q = '_';
+    }
+
+    char real[700];
+    if (resolve_src(src, real, sizeof(real)) != 0)
+        return jerr("找不到源 JSON（给 file= 上一份 curl 返回的文件路径）");
+    if (!tpl[0])
+        return jerr("缺少 curl 模板：把新接口的 curl 命令贴进来，用 {{id}} 代表要替换的字段值，例如 "
+                    "curl 'https://api.x.com/detail?id={{id}}' -H '...'");
+
+    long limit = jget_int(json_in, "limit", 0);
+    long timeout = jget_int(json_in, "timeout", 20);
+    long retries = jget_int(json_in, "retries", 2);
+    if (limit < 1) limit = 1;
+    if (limit > 500) limit = 500;
+    if (timeout < 3) timeout = 3;
+    if (timeout > 120) timeout = 120;
+    if (retries < 0) retries = 0;
+    if (retries > 5) retries = 5;
+
+    mkdir(WORK_DIR "/gen", 0777);
+    long ts = (long)time(NULL);
+    char tplf[800], outf[820];
+    snprintf(tplf, sizeof(tplf), WORK_DIR "/gen/loop_%ld_%d.tpl", ts, (int)getpid());
+    if (!out[0]) snprintf(outf, sizeof(outf), WORK_DIR "/gen/loop_%ld.json", ts);
+    else snprintf(outf, sizeof(outf), "%s", out);
+
+    FILE *f = fopen(tplf, "w");
+    if (!f) return jerr("写循环模板失败");
+    fwrite(tpl, 1, strlen(tpl), f);
+    fclose(f);
+
+    char qs[800], qt[820], qo[900], qf[120], cmd[2600];
+    sq(real, qs, sizeof(qs));
+    sq(tplf, qt, sizeof(qt));
+    sq(outf, qo, sizeof(qo));
+    sq(field, qf, sizeof(qf));
+    snprintf(cmd, sizeof(cmd),
+        "python3 /opt/llama/agent/curl_loop.py --src %s --tpl %s --field %s --out %s "
+        "--limit %ld --workers 4 --timeout %ld --retries %ld 2>/dev/null",
+        qs, qt, qf, qo, limit, timeout, retries);
+
+    FILE *p = popen(cmd, "r");
+    if (!p) { unlink(tplf); return jerr("启动循环请求失败（缺 python3 / curl_loop.py？）"); }
+    char buf[4096];
+    size_t n = fread(buf, 1, sizeof(buf) - 1, p);
+    int rc = pclose(p);
+    buf[n] = 0;
+    unlink(tplf);
+    if (n == 0 || buf[0] != '{') {
+        return jerr(rc == 0 ? "循环请求没有返回结果（检查 curl_loop.py 是否已安装）"
+                            : "循环请求失败（看 curl 模板是否能单独跑通）");
+    }
+    return strdup(buf);
+}
+
+
+/* 把 job id 限制在安全字符内，防目录穿越 */
+static int job_safe(const char *job) {
+    if (!job || !job[0] || strlen(job) > 40) return 0;
+    for (const char *q = job; *q; q++)
+        if (!(isalnum((unsigned char)*q) || *q == '_' || *q == '-')) return 0;
+    return 1;
+}
+
+/* 异步循环：返回 job id，实际进度写 progress 文件；可 loop_cancel 中止 */
+static char *loop_start(const char *json_in) {
+    char src[700] = {0}, tpl[16384] = {0}, field[80] = "id";
+    jget(json_in, "file", src, sizeof(src));
+    if (!src[0]) jget(json_in, "path", src, sizeof(src));
+    jget(json_in, "curl", tpl, sizeof(tpl));
+    if (!tpl[0]) jget(json_in, "template", tpl, sizeof(tpl));
+    if (!jget(json_in, "field", field, sizeof(field)) || !field[0])
+        snprintf(field, sizeof(field), "id");
+    for (char *q = field; *q; q++)
+        if (!(isalnum((unsigned char)*q) || *q == '_' || *q == '.' || *q == '-')) *q = '_';
+
+    char real[700];
+    if (resolve_src(src, real, sizeof(real)) != 0)
+        return jerr("找不到源 JSON（给 file= 上一份 curl 返回的文件路径）");
+    if (!tpl[0])
+        return jerr("缺少 curl 模板：贴新接口的 curl 命令，用 {{id}} 代表要替换的字段值");
+
+    long limit = jget_int(json_in, "limit", 0);       /* 0=全部 */
+    long timeout = jget_int(json_in, "timeout", 20);
+    long retries = jget_int(json_in, "retries", 2);
+    if (limit < 0) limit = 0;
+    if (timeout < 3) timeout = 3;
+    if (timeout > 120) timeout = 120;
+    if (retries < 0) retries = 0;
+    if (retries > 5) retries = 5;
+
+    mkdir(WORK_DIR "/gen", 0777);
+    long ts = (long)time(NULL);
+    char job[64];
+    snprintf(job, sizeof(job), "%ld_%d", ts, (int)getpid());
+
+    char tplf[800], outf[820], progf[820], cancf[820], logf[820], pidf[820];
+    snprintf(tplf, sizeof(tplf), WORK_DIR "/gen/loop_%s.tpl", job);
+    snprintf(outf, sizeof(outf), WORK_DIR "/gen/loop_%s.json", job);
+    snprintf(progf, sizeof(progf), WORK_DIR "/gen/loop_%s.progress", job);
+    snprintf(cancf, sizeof(cancf), WORK_DIR "/gen/loop_%s.cancel", job);
+    snprintf(logf, sizeof(logf), WORK_DIR "/gen/loop_%s.log", job);
+    snprintf(pidf, sizeof(pidf), WORK_DIR "/gen/loop_%s.pid", job);
+
+    FILE *f = fopen(tplf, "w");
+    if (!f) return jerr("写循环模板失败");
+    fwrite(tpl, 1, strlen(tpl), f);
+    fclose(f);
+    unlink(cancf);
+
+    char qs[800], qt[820], qo[900], qf[120], qp[820], qc[820], cmd[3000];
+    sq(real, qs, sizeof(qs));
+    sq(tplf, qt, sizeof(qt));
+    sq(outf, qo, sizeof(qo));
+    sq(field, qf, sizeof(qf));
+    sq(progf, qp, sizeof(qp));
+    sq(cancf, qc, sizeof(qc));
+    snprintf(cmd, sizeof(cmd),
+        "( python3 /opt/llama/agent/curl_loop.py --src %s --tpl %s --field %s --out %s "
+        "--limit %ld --workers 4 --timeout %ld --retries %ld --progress %s --cancel %s "
+        ") > %s 2>&1 & echo $! > %s",
+        qs, qt, qf, qo, limit, timeout, retries, qp, qc, logf, pidf);
+    if (system(cmd) != 0) return jerr("启动循环任务失败（缺 python3 / curl_loop.py？）");
+
+    char *o = malloc(1200);
+    if (!o) return NULL;
+    snprintf(o, 1200,
+        "{\"ok\":1,\"job\":\"%s\",\"path\":\"%s\",\"progress\":\"%s\","
+        "\"answer\":\"已开始循环请求，可在弹窗里看进度并随时中止\"}",
+        job, outf, progf);
+    return o;
+}
+
+static char *loop_status(const char *json_in) {
+    char job[64] = {0};
+    jget(json_in, "job", job, sizeof(job));
+    if (!job_safe(job)) return jerr("job 不合法");
+    char progf[820], raw[4096];
+    snprintf(progf, sizeof(progf), WORK_DIR "/gen/loop_%s.progress", job);
+    FILE *f = fopen(progf, "r");
+    if (!f)
+        return strdup("{\"ok\":1,\"state\":\"starting\",\"done\":0,\"total\":0,\"ok_count\":0,\"failed\":0}");
+    size_t n = fread(raw, 1, sizeof(raw) - 1, f);
+    fclose(f);
+    raw[n] = 0;
+    char *brace = strchr(raw, '{');
+    if (!brace)
+        return strdup("{\"ok\":1,\"state\":\"starting\"}");
+
+    /* 进程已经没了但进度还停在 running/starting：别让页面无限转 */
+    if (strstr(raw, "\"state\": \"running\"") || strstr(raw, "\"state\": \"starting\"")) {
+        char pidf[820], outf[820];
+        snprintf(pidf, sizeof(pidf), WORK_DIR "/gen/loop_%s.pid", job);
+        snprintf(outf, sizeof(outf), WORK_DIR "/gen/loop_%s.json", job);
+        FILE *pf = fopen(pidf, "r");
+        long pid = 0;
+        if (pf) { if (fscanf(pf, "%ld", &pid) != 1) pid = 0; fclose(pf); }
+        if (pid > 0 && kill((pid_t)pid, 0) != 0) {
+            char *o = malloc(strlen(outf) + 300);
+            if (!o) return NULL;
+            snprintf(o, strlen(outf) + 300,
+                "{\"ok\":1,\"job\":\"%s\",\"state\":\"failed\","
+                "\"error\":\"任务进程已退出（看 /tmp/llama_agent/gen/loop_%s.log）\","
+                "\"path\":\"%s\"}", job, job, outf);
+            return o;
+        }
+    }
+    char *o = malloc(strlen(brace) + 200);
+    if (!o) return NULL;
+    snprintf(o, strlen(brace) + 200, "{\"ok\":1,\"job\":\"%s\",%s", job, brace + 1);
+    return o;
+}
+
+static char *loop_cancel(const char *json_in) {
+    char job[64] = {0};
+    jget(json_in, "job", job, sizeof(job));
+    if (!job_safe(job)) return jerr("job 不合法");
+    char cancf[820];
+    snprintf(cancf, sizeof(cancf), WORK_DIR "/gen/loop_%s.cancel", job);
+    FILE *f = fopen(cancf, "w");
+    if (!f) return jerr("没法创建中止标记");
+    fputs("1", f);
+    fclose(f);
+    return strdup("{\"ok\":1,\"answer\":\"已请求中止，正在收尾并写出已获取的数据…\"}");
+}
+
 /* ---------------- 入口 ---------------- */
 static char *run(const char *json_in) {
     char op[32] = {0};
     jget(json_in, "op", op, sizeof(op));
+
+    if (!strcmp(op, "loop")) return run_loop(json_in);
+    if (!strcmp(op, "loop_start")) return loop_start(json_in);
+    if (!strcmp(op, "loop_status")) return loop_status(json_in);
+    if (!strcmp(op, "loop_cancel")) return loop_cancel(json_in);
 
     /* JSON 处理是 jq 插件的事，这里只管发请求 */
     curlreq_t *r = calloc(1, sizeof(curlreq_t));
@@ -1191,6 +1428,10 @@ static plugin_desc_t desc = {
     "  |  {\"op\":\"jq\",\"file\":\"<send 返回的 file>\",\"path\":\".data.rows\"}          探测：类型/长度/首项字段"
     "  |  {\"op\":\"jq\",\"file\":\"...\",\"path\":\".data.rows\",\"offset\":0,\"limit\":5}  取一批"
     "  |  {\"op\":\"jq\",\"file\":\"...\",\"query\":\".data.rows|map(.title)\"}            自定义表达式"
+    "  |  {\"op\":\"loop\",\"file\":\"<上一份 JSON>\",\"field\":\"id\","
+    "\"curl\":\"curl 'https://api.x.com/detail?id={{id}}' -H '...'\"}   "
+    "按字段值循环请求并合并（limit=0 全部，默认；可选 timeout/retries）"
+    "  |  {\"op\":\"loop_start\",...} / loop_status job / loop_cancel job  异步任务（页面用）"
     "  |  可选 \"full\":1 显示更多响应内容",
     run,
     "curl,http,request,api,fetch,请求,接口,抓取"
